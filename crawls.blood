@@ -1,0 +1,174 @@
+/// Crawls: follow the links of a website and scrape each page.
+namespace olostep
+
+priv const FIELD_START_URL: str = "start_url"
+priv const FIELD_PAGES: str = "pages"
+priv const FIELD_PAGES_COUNT: str = "pages_count"
+priv const FIELD_EXTERNAL_URLS: str = "external_urls"
+priv const FIELD_FAILED_URLS: str = "failed_urls"
+
+priv const INPUT_START_URL: str = "start_url"
+priv const INPUT_MAX_PAGES: str = "max_pages"
+priv const INPUT_MAX_DEPTH: str = "max_depth"
+priv const INPUT_TIMEOUT: str = "timeout"
+
+priv const QUERY_SEARCH_QUERY: str = "search_query"
+
+/// The body of `POST /v1/crawls`. The SDK leaves out every field that you do not set.
+@derive(std.Json)
+pub struct CrawlRequest {
+    pub start_url: str
+    /// URL patterns to crawl.
+    @std.Json(omit_empty: true)
+    pub include_urls: Vec<str> = []
+    /// URL patterns to skip.
+    @std.Json(omit_empty: true)
+    pub exclude_urls: Vec<str> = []
+    @std.Json(omit_empty: true)
+    pub max_pages: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub max_depth: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub include_external: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub include_subdomain: Option<bool> = .None
+    /// Orders the pages by how well they match this text.
+    @std.Json(omit_empty: true)
+    pub search_query: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub top_n: Option<u64> = .None
+    /// A URL, an object that names the endpoint, `null`, `""` or `false`.
+    @std.Json(omit_empty: true)
+    pub webhook: Option<std.json.Value> = .None
+    /// The older name of `webhook`.
+    @std.Json(omit_empty: true)
+    pub webhook_url: Option<std.json.Value> = .None
+    /// Seconds after which the API ends the crawl with the pages that it has.
+    @std.Json(omit_empty: true)
+    pub timeout: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub follow_robots_txt: Option<bool> = .None
+    /// The scrape settings of each page, for example `{"formats":["html"]}`.
+    @std.Json(omit_empty: true)
+    pub scrape_options: Option<std.json.Value> = .None
+    /// Build it with [[Metadata]]: `metadata: .Some(m.to_json())`.
+    @std.Json(omit_empty: true)
+    pub metadata: Option<std.json.Value> = .None
+}
+
+/// A crawl. `raw` keeps every field that the API sent.
+pub struct Crawl {
+    pub id: str
+    pub object: str
+    /// Stays text, so a new server status never breaks decoding.
+    pub status: str
+    /// Unix time in seconds.
+    pub created: u64
+    pub start_url: str
+    pub metadata: std.json.Value
+    pub raw: std.json.Value
+    pub idempotent_replayed: bool
+}
+
+/// Query parameters of [[Client.list_crawl_pages]].
+pub struct CrawlPagesParams {
+    /// The cursor of the previous page.
+    pub cursor: Option<i64> = .None
+    pub limit: Option<u64> = .None
+    /// Orders the pages by how well they match this text.
+    pub search_query: Option<str> = .None
+    /// `html`, `markdown` or both.
+    pub formats: Vec<str> = []
+}
+
+/// One page of crawled pages.
+pub struct CrawlPagesPage {
+    pub object: str
+    pub status: str
+    pub pages_count: f64
+    /// The pages, each an object with `id`, `retrieve_id` and `url`.
+    pub pages: Vec<std.json.Value>
+    pub external_urls: Vec<str>
+    pub failed_urls: Vec<str>
+    /// Reads the next page. `.None` on the last page, and also when the API sends a number that it
+    /// cannot accept back; [[Client.next_crawl_pages_page]] reports that case.
+    pub cursor: Option<i64>
+    pub metadata: std.json.Value
+    pub raw: std.json.Value
+    pub idempotent_replayed: bool
+}
+
+/// Starts a crawl: `POST /v1/crawls`.
+pub fn Client.create_crawl(c: Client, body: CrawlRequest, options: CallOptions = CallOptions {}) -> Crawl
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    check_not_empty(INPUT_START_URL, body.start_url)?
+    check_range(INPUT_MAX_PAGES, body.max_pages, 1, MAX_SAFE_INTEGER)?
+    check_range(INPUT_MAX_DEPTH, body.max_depth, 1, MAX_SAFE_INTEGER)?
+    check_range(INPUT_TOP_N, body.top_n, 1, MAX_SAFE_INTEGER)?
+    check_range(INPUT_TIMEOUT, body.timeout, 1, MAX_SAFE_INTEGER)?
+    check_new_metadata(body.metadata)?
+    crawl_of(post_reply(c, PATH_CRAWLS, std.json.encode(body), options)?)?
+}
+
+/// Reads a crawl: `GET /v1/crawls/{crawlId}`.
+pub fn Client.get_crawl(c: Client, id: str, options: CallOptions = CallOptions {}) -> Crawl
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    crawl_of(get_reply(c, resource_path(PATH_CRAWLS, id)?, options)?)?
+}
+
+/// Reads one page of finished pages: `GET /v1/crawls/{crawlId}/pages`. Use
+/// [[Client.next_crawl_pages_page]] to walk all pages.
+pub fn Client.list_crawl_pages(
+    c: Client
+    id: str
+    params: CrawlPagesParams = CrawlPagesParams {}
+    options: CallOptions = CallOptions {}
+) -> CrawlPagesPage
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    let path: str = "${resource_path(PATH_CRAWLS, id)?}$SUBPATH_PAGES"
+    let query: Vec<(str, str)> = []
+    push_page_query(mut query, params.cursor, params.limit)?
+    if params.search_query is .Some(text) { query.push((QUERY_SEARCH_QUERY, text.clone())) }
+    push_formats(mut query, params.formats)
+    let Reply { status, raw, idempotent_replayed } = get_reply(c, with_query(path, query), options)?
+    CrawlPagesPage {
+        object: require_str(raw, FIELD_OBJECT, status)?
+        status: require_str(raw, FIELD_STATUS, status)?
+        pages_count: require_f64(raw, FIELD_PAGES_COUNT, status)?
+        pages: require_list(raw, FIELD_PAGES, status)?
+        external_urls: require_str_list(raw, FIELD_EXTERNAL_URLS, status)?
+        failed_urls: require_str_list(raw, FIELD_FAILED_URLS, status)?
+        cursor: page_cursor(raw, status)?
+        metadata: response_metadata(raw, status)?
+        raw
+        idempotent_replayed
+    }
+}
+
+/// Merges or clears the metadata of a crawl: `POST /v1/crawls/{crawlId}`.
+pub fn Client.update_crawl_metadata(c: Client, id: str, patch: MetadataPatch, options: CallOptions = CallOptions {}) -> Crawl
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    crawl_of(update_metadata(c, PATH_CRAWLS, id, patch, options)?)?
+}
+
+priv fn crawl_of(move reply: Reply) -> Crawl fails { DecodeError } {
+    let Reply { status, raw, idempotent_replayed } = move reply
+    Crawl {
+        id: require_str(raw, FIELD_ID, status)?
+        object: require_str(raw, FIELD_OBJECT, status)?
+        status: require_str(raw, FIELD_STATUS, status)?
+        created: require_u64(raw, FIELD_CREATED, status)?
+        start_url: require_str(raw, FIELD_START_URL, status)?
+        metadata: response_metadata(raw, status)?
+        raw
+        idempotent_replayed
+    }
+}

@@ -1,0 +1,3 @@
+# Binaries that `blood build` writes next to the manifest.
+/quickstart
+/examples/quickstart/quickstart

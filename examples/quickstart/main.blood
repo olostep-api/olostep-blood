@@ -1,0 +1,42 @@
+/// Scrapes one page and prints its Markdown.
+namespace quickstart
+
+const API_KEY_VARIABLE: str = "OLOSTEP_API_KEY"
+const PAGE_URL: str = "https://example.com"
+const FORMAT_MARKDOWN: str = "markdown"
+const FIELD_MARKDOWN: str = "markdown_content"
+
+/// Scrapes `url` and returns its Markdown, or an empty text when the API sent none.
+fn scrape_markdown(client: olostep.Client, url: str) -> str
+    needs { http.Client }
+    fails { olostep.ApiError, olostep.DecodeError, olostep.TransportError, olostep.ValidationError, olostep.TimeoutError }
+{
+    let scrape: olostep.Scrape = client.create_scrape(olostep.ScrapeRequest {
+        url_to_scrape: url.clone()
+        formats: [FORMAT_MARKDOWN]
+    })?
+    let content: Option<view std.json.Value> = scrape.result.get_view(FIELD_MARKDOWN)
+    if content is .Some(value) { value.as_str() ?? "" } else { "" }
+}
+
+/// Returns the text to print. Every failure of the SDK has its own arm.
+fn report(api_key: str, url: str) -> str needs { http.Client } {
+    try {
+        let client: olostep.Client = olostep.Client.new(api_key)?
+        defer client.close()
+        scrape_markdown(client, url)?
+    } catch {
+        olostep.ApiError { status, code, request_id, .. } => "The API refused the request: HTTP $status, code $code, request $request_id"
+        olostep.DecodeError { detail, .. } => "The API sent an unexpected response: $detail"
+        olostep.TransportError { detail, retryable } => "The request failed: $detail (safe to resend: $retryable)"
+        olostep.ValidationError { field, detail } => "The value of $field $detail"
+        olostep.TimeoutError { phase } => "The request timed out: $phase"
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let api_key: str = std.sys.Env.var(API_KEY_VARIABLE) ?? ""
+        std.sys.Stdio.write_out("${report(api_key, PAGE_URL)}\n")?
+    }
+}

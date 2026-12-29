@@ -1,0 +1,12 @@
+/// Scrapes one page with the `olostep` SDK. `workspace.blood` in the repository root pins the
+/// compiler and holds the grants. A package outside this repository declares both itself; the
+/// README shows how.
+Package {
+    name: "quickstart"
+    version: "0.1.0"
+    entry: "quickstart.main"
+    deps: [
+        Dep { name: "olostep", source: .Path { path: "../.." }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

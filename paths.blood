@@ -1,0 +1,134 @@
+/// Request paths, resource IDs and query strings.
+namespace olostep
+
+priv const PATH_SCRAPES: str = "/v1/scrapes"
+priv const PATH_BATCHES: str = "/v1/batches"
+priv const PATH_CRAWLS: str = "/v1/crawls"
+priv const PATH_MAPS: str = "/v1/maps"
+priv const PATH_ANSWERS: str = "/v1/answers"
+priv const PATH_SEARCHES: str = "/v1/searches"
+priv const PATH_RETRIEVE: str = "/v1/retrieve"
+
+priv const SUBPATH_ITEMS: str = "/items"
+priv const SUBPATH_PAGES: str = "/pages"
+priv const SUBPATH_CANCEL: str = "/cancel"
+
+// Query keys that more than one operation uses.
+priv const QUERY_CURSOR: str = "cursor"
+priv const QUERY_LIMIT: str = "limit"
+priv const QUERY_FORMATS: str = "formats"
+
+priv const INPUT_ID: str = "id"
+priv const INPUT_PATH: str = "path"
+
+/// How many times a raw path may be percent-decoded before the SDK refuses it.
+priv const MAX_PATH_DECODE_ROUNDS: u64 = 3
+
+priv const SEGMENT_CURRENT: str = "."
+priv const SEGMENT_PARENT: str = ".."
+priv const PATH_ROOT: str = "/"
+priv const PATH_AUTHORITY_MARK: str = "//"
+
+priv fn is_control(b: u8) -> bool { b < ' ' || b == 127 }
+
+/// Whether `b` can change the meaning of a path when a proxy or a server decodes it.
+priv fn changes_path(b: u8) -> bool {
+    b == '/' || b == '\\' || b == '?' || b == '#' || b == '%' || b == ';' || is_control(b)
+}
+
+/// Refuses an ID that could change the request path, before any escaping.
+priv fn check_id(id: str) fails { ValidationError } {
+    if id.is_empty() { fail ValidationError { field: INPUT_ID, detail: "must not be empty" } }
+    if id == SEGMENT_CURRENT || id == SEGMENT_PARENT {
+        fail ValidationError { field: INPUT_ID, detail: "must not be a dot segment" }
+    }
+    let bytes: [u8] = id
+    for b in bytes {
+        if changes_path(b) {
+            fail ValidationError { field: INPUT_ID, detail: "must not contain a path, query or control character" }
+        }
+    }
+}
+
+/// Builds `{collection}/{id}` from a checked and percent-encoded ID.
+priv fn resource_path(collection: str, id: str) -> str fails { ValidationError } {
+    check_id(id)?
+    let path: str = "$collection/"
+    std.enc.push_percent(mut path, id, .Component)
+    path
+}
+
+/// Appends `query` to `path`. Names and values are percent-encoded, and repeated names stay.
+priv fn with_query(path: str, query: Vec<(str, str)>) -> str {
+    let target: str = path.clone()
+    for i in 0..query.len() {
+        target.push(if i == 0 { "?" } else { "&" })
+        std.enc.push_percent(mut target, query[i].0, .Component)
+        target.push("=")
+        std.enc.push_percent(mut target, query[i].1, .Component)
+    }
+    target
+}
+
+priv fn has_dot_segment(path: str) -> bool {
+    for segment in path.split(PATH_ROOT) {
+        if segment == SEGMENT_CURRENT || segment == SEGMENT_PARENT { return true }
+    }
+    false
+}
+
+priv fn has_backslash_or_control(path: str) -> bool {
+    let bytes: [u8] = path
+    for b in bytes {
+        if b == '\\' || is_control(b) { return true }
+    }
+    false
+}
+
+/// Accepts an absolute path on the client's own origin. The path must stay free of traversal,
+/// query and fragment marks, backslashes and control bytes at every level of percent-encoding.
+priv fn check_raw_path(path: str) fails { ValidationError } {
+    if !path.starts_with(PATH_ROOT) {
+        fail ValidationError { field: INPUT_PATH, detail: "must start with /" }
+    }
+    let decoded: str = path.clone()
+    for _ in 0..MAX_PATH_DECODE_ROUNDS {
+        if decoded.contains("?") || decoded.contains("#") {
+            fail ValidationError { field: INPUT_PATH, detail: "must not contain a query or a fragment" }
+        }
+        if decoded.starts_with(PATH_AUTHORITY_MARK) {
+            fail ValidationError { field: INPUT_PATH, detail: "must not start with //" }
+        }
+        if has_dot_segment(decoded) {
+            fail ValidationError { field: INPUT_PATH, detail: "must not contain a dot segment" }
+        }
+        if has_backslash_or_control(decoded) {
+            fail ValidationError { field: INPUT_PATH, detail: "must not contain a backslash or a control character" }
+        }
+        let next: str = ""
+        try {
+            std.enc.push_percent_decode(mut next, decoded)?
+        } catch {
+            std.Malformed { .. } => fail ValidationError { field: INPUT_PATH, detail: "has invalid percent-encoding" }
+        }
+        if next == decoded { return }
+        decoded = next
+    }
+    fail ValidationError { field: INPUT_PATH, detail: "is percent-encoded too many times" }
+}
+
+/// Adds the query parameters that both page lists share.
+priv fn push_page_query(mut query: Vec<(str, str)>, cursor: Option<i64>, limit: Option<u64>) fails { ValidationError } {
+    if cursor is .Some(n) {
+        let max: i64 = MAX_SAFE_INTEGER.to_i64()
+        if n < -max || n > max { fail ValidationError { field: QUERY_CURSOR, detail: "must be from -$max to $max" } }
+        query.push((QUERY_CURSOR, "$n"))
+    }
+    check_range(QUERY_LIMIT, limit, 0, MAX_SAFE_INTEGER)?
+    if limit is .Some(n) { query.push((QUERY_LIMIT, "$n")) }
+}
+
+/// Adds one `formats` parameter per format.
+priv fn push_formats(mut query: Vec<(str, str)>, formats: Vec<str>) {
+    for format in formats { query.push((QUERY_FORMATS, format.clone())) }
+}

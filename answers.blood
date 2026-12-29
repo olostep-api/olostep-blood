@@ -1,0 +1,72 @@
+/// Answers: research a question on the web.
+namespace olostep
+
+priv const FIELD_TASK: str = "task"
+priv const INPUT_TASK: str = "task"
+
+/// The body of `POST /v1/answers`. The SDK leaves out every field that you do not set.
+@derive(std.Json)
+pub struct AnswerRequest {
+    /// The question or the research task.
+    pub task: str
+    /// The shape of the answer: a text or an object.
+    @std.Json(omit_empty: true)
+    pub json_format: Option<std.json.Value> = .None
+    /// Build it with [[Metadata]]: `metadata: .Some(m.to_json())`.
+    @std.Json(omit_empty: true)
+    pub metadata: Option<std.json.Value> = .None
+}
+
+/// An answer. `raw` keeps every field that the API sent.
+pub struct Answer {
+    pub id: str
+    pub object: str
+    /// Unix time in seconds.
+    pub created: f64
+    pub task: str
+    pub metadata: std.json.Value
+    /// The payload as the API sent it, or `null` when the API sent none.
+    pub result: std.json.Value
+    pub raw: std.json.Value
+    pub idempotent_replayed: bool
+}
+
+/// Asks a question: `POST /v1/answers`.
+pub fn Client.create_answer(c: Client, body: AnswerRequest, options: CallOptions = CallOptions {}) -> Answer
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    check_not_empty(INPUT_TASK, body.task)?
+    check_new_metadata(body.metadata)?
+    answer_of(post_reply(c, PATH_ANSWERS, std.json.encode(body), options)?)?
+}
+
+/// Reads an answer: `GET /v1/answers/{answerId}`.
+pub fn Client.get_answer(c: Client, id: str, options: CallOptions = CallOptions {}) -> Answer
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    answer_of(get_reply(c, resource_path(PATH_ANSWERS, id)?, options)?)?
+}
+
+/// Merges or clears the metadata of an answer: `POST /v1/answers/{answerId}`.
+pub fn Client.update_answer_metadata(c: Client, id: str, patch: MetadataPatch, options: CallOptions = CallOptions {}) -> Answer
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    answer_of(update_metadata(c, PATH_ANSWERS, id, patch, options)?)?
+}
+
+priv fn answer_of(move reply: Reply) -> Answer fails { DecodeError } {
+    let Reply { status, raw, idempotent_replayed } = move reply
+    Answer {
+        id: require_str(raw, FIELD_ID, status)?
+        object: require_str(raw, FIELD_OBJECT, status)?
+        created: require_f64(raw, FIELD_CREATED, status)?
+        task: require_str(raw, FIELD_TASK, status)?
+        metadata: response_metadata(raw, status)?
+        result: optional_result(raw)
+        raw
+        idempotent_replayed
+    }
+}

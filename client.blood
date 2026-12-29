@@ -1,0 +1,68 @@
+/// The client handle and the options of one call.
+namespace olostep
+
+/// The production API.
+pub const DEFAULT_BASE_URL: str = "https://api.olostep.com"
+
+priv const INPUT_API_KEY: str = "api_key"
+priv const INPUT_BASE_URL: str = "base_url"
+
+/// Owns the API key and the base URL. `Client` is linear: the compiler refuses a path that drops
+/// it, so call [[Client.close]] on every path, normally with `defer client.close()`.
+pub linear struct Client {
+    priv key: std.crypto.Secret<Vec<u8>>
+    priv base_url: str
+}
+
+/// Options of one call. The SDK never creates an idempotency key and never sends a request twice.
+pub struct CallOptions {
+    /// Sent as `Idempotency-Key`. Only create and metadata update operations, and
+    /// [[Client.raw_request]], accept it.
+    pub idempotency_key: Option<str> = .None
+    /// Replaces the default phase timeouts of the call.
+    pub timeout: Option<http.ClientTimeout> = .None
+}
+
+/// Creates a client for the production API.
+pub fn Client.new(api_key: str) -> Client fails { ValidationError } {
+    Client.with_base_url(api_key, DEFAULT_BASE_URL)?
+}
+
+/// Creates a client for another `http` or `https` origin, with an optional path prefix. The SDK
+/// removes trailing slashes. The caller's transport decides whether it accepts plain `http`.
+pub fn Client.with_base_url(api_key: str, base_url: str) -> Client fails { ValidationError } {
+    check_api_key(api_key)?
+    let base: str = checked_base_url(base_url)?
+    Client { key: std.crypto.Secret.new(std.bytes.of_str(api_key)), base_url: base }
+}
+
+/// Wipes the API key and consumes the client.
+pub fn Client.close(move c: Client) {
+    let Client { key, base_url: _ } = move c
+    key.wipe()
+}
+
+/// Accepts visible ASCII only, so the key always fits into a bearer header.
+priv fn check_api_key(api_key: str) fails { ValidationError } {
+    if api_key.is_empty() { fail ValidationError { field: INPUT_API_KEY, detail: "must not be empty" } }
+    let bytes: [u8] = api_key
+    for b in bytes {
+        if b < '!' || b > '~' {
+            fail ValidationError { field: INPUT_API_KEY, detail: "must hold visible ASCII characters only" }
+        }
+    }
+}
+
+priv fn checked_base_url(base_url: str) -> str fails { ValidationError } {
+    if base_url.contains("?") || base_url.contains("#") {
+        fail ValidationError { field: INPUT_BASE_URL, detail: "must not contain a query or a fragment" }
+    }
+    try {
+        let _ = http.parse_url(base_url)?
+    } catch {
+        http.BadUrl { .. } => fail ValidationError { field: INPUT_BASE_URL, detail: "must be an absolute http or https URL" }
+    }
+    let end: u64 = base_url.len()
+    while end > 0 && base_url.byte(end - 1) == '/' { end -= 1 }
+    base_url[0..end].clone()
+}

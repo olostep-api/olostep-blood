@@ -1,0 +1,65 @@
+/// Retrieve: read stored content.
+namespace olostep
+
+priv const FIELD_MARKDOWN_CONTENT: str = "markdown_content"
+priv const FIELD_HTML_CONTENT: str = "html_content"
+priv const FIELD_JSON_CONTENT: str = "json_content"
+priv const FIELD_JSON_URL: str = "json_url"
+priv const FIELD_SCREENSHOT_HOSTED_URL: str = "screenshot_hosted_url"
+priv const FIELD_HTML_HOSTED_URL: str = "html_hosted_url"
+priv const FIELD_MARKDOWN_HOSTED_URL: str = "markdown_hosted_url"
+priv const FIELD_JSON_HOSTED_URL: str = "json_hosted_url"
+priv const FIELD_RAW_BASE64_ENCODED_DATA: str = "raw_base64_encoded_data"
+priv const FIELD_RAW_BYTES_HOSTED_URL: str = "raw_bytes_hosted_url"
+
+priv const QUERY_RETRIEVE_ID: str = "retrieve_id"
+
+/// Query parameters of [[Client.retrieve]].
+pub struct RetrieveParams {
+    /// The `retrieve_id` of a scrape, a batch item or a crawl page.
+    pub retrieve_id: str
+    /// The formats to return, such as `markdown` or `html`.
+    pub formats: Vec<str> = []
+}
+
+/// Stored content. The contract promises no field, so a format that is absent or `null` reads as
+/// `.None`. Large content comes as a hosted URL.
+pub struct RetrievedContent {
+    pub markdown_content: Option<str>
+    pub html_content: Option<str>
+    pub json_content: Option<str>
+    pub json_url: Option<str>
+    pub screenshot_hosted_url: Option<str>
+    pub html_hosted_url: Option<str>
+    pub markdown_hosted_url: Option<str>
+    pub json_hosted_url: Option<str>
+    pub raw_base64_encoded_data: Option<str>
+    pub raw_bytes_hosted_url: Option<str>
+    pub raw: std.json.Value
+    pub idempotent_replayed: bool
+}
+
+/// Reads stored content: `GET /v1/retrieve`.
+pub fn Client.retrieve(c: Client, params: RetrieveParams, options: CallOptions = CallOptions {}) -> RetrievedContent
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    check_not_empty(QUERY_RETRIEVE_ID, params.retrieve_id)?
+    let query: Vec<(str, str)> = [(QUERY_RETRIEVE_ID, params.retrieve_id.clone())]
+    push_formats(mut query, params.formats)
+    let Reply { status, raw, idempotent_replayed } = get_reply(c, with_query(PATH_RETRIEVE, query), options)?
+    RetrievedContent {
+        markdown_content: optional_str(raw, FIELD_MARKDOWN_CONTENT, status)?
+        html_content: optional_str(raw, FIELD_HTML_CONTENT, status)?
+        json_content: optional_str(raw, FIELD_JSON_CONTENT, status)?
+        json_url: optional_str(raw, FIELD_JSON_URL, status)?
+        screenshot_hosted_url: optional_str(raw, FIELD_SCREENSHOT_HOSTED_URL, status)?
+        html_hosted_url: optional_str(raw, FIELD_HTML_HOSTED_URL, status)?
+        markdown_hosted_url: optional_str(raw, FIELD_MARKDOWN_HOSTED_URL, status)?
+        json_hosted_url: optional_str(raw, FIELD_JSON_HOSTED_URL, status)?
+        raw_base64_encoded_data: optional_str(raw, FIELD_RAW_BASE64_ENCODED_DATA, status)?
+        raw_bytes_hosted_url: optional_str(raw, FIELD_RAW_BYTES_HOSTED_URL, status)?
+        raw
+        idempotent_replayed
+    }
+}

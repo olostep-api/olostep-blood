@@ -1,0 +1,240 @@
+namespace olostep
+
+priv const ITEMS_PATH: str = "/v1/batches/b1/items"
+priv const PAGES_PATH: str = "/v1/crawls/c1/pages"
+
+/// A page of batch items whose items are `items`. An empty `cursor` leaves the field out.
+priv fn items_page(items: str, cursor: str) -> str {
+    let next: str = if cursor.is_empty() { "" } else { ",\"cursor\":$cursor" }
+    "{\"id\":\"b1\",\"object\":\"batch\",\"status\":\"completed\",\"items\":[$items],\"items_count\":1$next}"
+}
+
+priv fn crawl_page(pages: str, cursor: str) -> str {
+    let next: str = if cursor.is_empty() { "" } else { ",\"cursor\":$cursor" }
+    "{\"object\":\"crawl\",\"status\":\"completed\",\"pages_count\":1,\"pages\":[$pages],\"external_urls\":[],\"failed_urls\":[]$next}"
+}
+
+priv fn page_route(target: str, body: str) -> http.StubRoute {
+    http.StubRoute.text(.Get, .Target(target.clone()), 200, body)
+}
+
+/// Walks batch items to the end and returns `pages read | reason | next cursor`.
+priv fn walk_items(move walk: PageWalk, params: BatchItemsParams = BatchItemsParams {}) -> str
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    let client: Client = Client.new(TEST_KEY)?
+    defer client.close()
+    let pages: u64 = 0
+    try {
+        while client.next_batch_items_page("b1", params, mut walk)? is .Some(_) { pages += 1 }
+        "$pages|done=${walk.is_done()}"
+    } catch {
+        PaginationError { reason, next_cursor } => "$pages|$reason|$next_cursor"
+        _ => ?
+    }
+}
+
+/// The same for crawl pages.
+priv fn walk_crawl(move walk: PageWalk) -> str
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    let client: Client = Client.new(TEST_KEY)?
+    defer client.close()
+    let pages: u64 = 0
+    try {
+        while client.next_crawl_pages_page("c1", CrawlPagesParams {}, mut walk)? is .Some(_) { pages += 1 }
+        "$pages|done=${walk.is_done()}"
+    } catch {
+        PaginationError { reason, next_cursor } => "$pages|$reason|$next_cursor"
+        _ => ?
+    }
+}
+
+test "a batch walk reads every page and keeps the filters" {
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(page_route("$ITEMS_PATH?status=failed&limit=2", items_page("1,2", "0")))
+        .with_route(page_route("$ITEMS_PATH?status=failed&cursor=0&limit=2", items_page("3", "7.0")))
+        .with_route(page_route("$ITEMS_PATH?status=failed&cursor=7&limit=2", items_page("", "9")))
+        .with_route(page_route("$ITEMS_PATH?status=failed&cursor=9&limit=2", items_page("4", "null")))
+    provide { http.Client.Stub(move stub) } {
+        let client: Client = Client.new(TEST_KEY)?
+        defer client.close()
+        let params: BatchItemsParams = BatchItemsParams { status: .Some(STATUS_FAILED), limit: .Some(2) }
+        let items: Vec<std.json.Value> = client.collect_batch_items("b1", params)?
+        assert std.json.encode(items) == "[1,2,3,4]"
+        assert http.ClientStubCtrl.request_count() == 4 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "a crawl walk reads every page, also after an empty page with cursor 0" {
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(page_route("$PAGES_PATH?search_query=q&formats=html&formats=markdown", crawl_page("", "0")))
+        .with_route(page_route("$PAGES_PATH?cursor=0&search_query=q&formats=html&formats=markdown", crawl_page("1", "2.0")))
+        .with_route(page_route("$PAGES_PATH?cursor=2&search_query=q&formats=html&formats=markdown", crawl_page("2", "")))
+    provide { http.Client.Stub(move stub) } {
+        let client: Client = Client.new(TEST_KEY)?
+        defer client.close()
+        let params: CrawlPagesParams = CrawlPagesParams { search_query: .Some("q"), formats: ["html", "markdown"] }
+        let pages: Vec<std.json.Value> = client.collect_crawl_pages("c1", params)?
+        assert std.json.encode(pages) == "[1,2]"
+        assert http.ClientStubCtrl.request_count() == 3 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "an empty batch page with cursor 0 ends the walk" {
+    provide { http.Client.Stub(stub_any(200, items_page("", "0"))) } {
+        assert walk_items(PageWalk.new())? == "1|done=true"
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a repeated cursor fails after the caller received the page" {
+    provide { http.Client.Stub(stub_any(200, items_page("1", "5"))) } {
+        assert walk_items(PageWalk.new())? == "2|repeated cursor|5"
+        assert walk_items(PageWalk.starting_at(5))? == "1|repeated cursor|5"
+        assert walk_items(PageWalk.new(), BatchItemsParams { cursor: .Some(5) })? == "1|repeated cursor|5"
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+    provide { http.Client.Stub(stub_any(200, crawl_page("1", "0"))) } {
+        assert walk_crawl(PageWalk.new())? == "2|repeated cursor|0"
+    }
+}
+
+test "a cursor that the API cannot accept back fails after the page" {
+    for cursor in ["2.5", "9007199254740992", "-9007199254740992", "1e300", "2.0000000000000001"] {
+        provide { http.Client.Stub(stub_any(200, items_page("1", cursor))) } {
+            assert walk_items(PageWalk.new())? == "1|invalid cursor|$cursor"
+        }
+        provide { http.Client.Stub(stub_any(200, crawl_page("1", cursor))) } {
+            assert walk_crawl(PageWalk.new())? == "1|invalid cursor|$cursor"
+        }
+    }
+}
+
+test "a cursor that is not a number becomes DecodeError" {
+    provide { http.Client.Stub(stub_any(200, items_page("1", "\"5\""))) } {
+        assert outcome_label(outcome(.ListBatchItems { id: "b1", params: BatchItemsParams {} })) == "decode field cursor has the wrong type"
+    }
+}
+
+/// Registers `count` pages. Page `i` points to cursor `i + 1`, and the last page has no cursor when
+/// `ends` is set.
+priv fn register_pages(count: u64, ends: bool) needs { http.ClientStubCtrl } {
+    for i in 0..count {
+        let target: str = if i == 0 { ITEMS_PATH } else { "$ITEMS_PATH?cursor=$i" }
+        let cursor: str = if ends && i + 1 == count { "" } else { "${i + 1}" }
+        http.ClientStubCtrl.add_route(page_route(target, items_page("$i", cursor)))
+    }
+}
+
+test "a walk stops after 100 pages with the cursor to resume from" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        register_pages(101, true)
+        assert walk_items(PageWalk.new())? == "100|page budget exhausted|100"
+        assert http.ClientStubCtrl.request_count() == 100
+        assert walk_items(PageWalk.starting_at(100))? == "1|done=true"
+    }
+}
+
+test "a walk of exactly 100 pages completes" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        register_pages(100, true)
+        assert walk_items(PageWalk.new())? == "100|done=true"
+    }
+}
+
+test "a smaller page budget applies, and the failure repeats" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        register_pages(5, true)
+        assert walk_items(PageWalk.new().with_max_pages(2)?)? == "2|page budget exhausted|2"
+        let client: Client = Client.new(TEST_KEY)?
+        defer client.close()
+        let walk: PageWalk = PageWalk.new().with_max_pages(1)?
+        assert client.next_batch_items_page("b1", BatchItemsParams {}, mut walk)? is .Some(_)
+        assert !walk.is_done()
+        for _ in 0..2 {
+            let reason: str = try {
+                let _ = client.next_batch_items_page("b1", BatchItemsParams {}, mut walk)?
+                "none"
+            } catch {
+                PaginationError { reason, .. } => reason
+                _ => ?
+            }
+            assert reason == PAGINATION_BUDGET_EXHAUSTED
+        }
+    }
+}
+
+test "the page budget goes from 1 to 100" {
+    for budget in [0u64, 101] {
+        let field: str = try {
+            let _ = PageWalk.new().with_max_pages(budget)?
+            "accepted"
+        } catch {
+            ValidationError { field, .. } => field
+        }
+        assert field == "max_pages"
+    }
+    let widest: PageWalk = PageWalk.new().with_max_pages(100)?
+    assert !widest.is_done()
+}
+
+test "a failed request leaves the walk where it was" {
+    provide { http.Client.Stub(stub_any(503, "{}")) } {
+        let client: Client = Client.new(TEST_KEY)?
+        defer client.close()
+        let walk: PageWalk = PageWalk.starting_at(3)
+        let status: u16 = try {
+            let _ = client.next_batch_items_page("b1", BatchItemsParams {}, mut walk)?
+            0
+        } catch {
+            ApiError { status, .. } => status
+            _ => ?
+        }
+        assert status == 503
+        http.ClientStubCtrl.add_route(page_route("$ITEMS_PATH?cursor=3", items_page("1", "")))
+        assert client.next_batch_items_page("b1", BatchItemsParams {}, mut walk)? is .Some(_)
+        assert walk.is_done()
+        assert client.next_batch_items_page("b1", BatchItemsParams {}, mut walk)? is .None
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "a request that fails before the first page leaves the walk unchanged" {
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(page_route("$ITEMS_PATH?cursor=3", items_page("1", "")))
+    provide { http.Client.Stub(move stub) } {
+        let client: Client = Client.new(TEST_KEY)?
+        defer client.close()
+        let walk: PageWalk = PageWalk.new()
+        let refused: str = try {
+            let _ = client.next_batch_items_page("b1", BatchItemsParams { cursor: .Some(9_007_199_254_740_992) }, mut walk)?
+            "sent"
+        } catch {
+            ValidationError { field, .. } => field
+            _ => ?
+        }
+        assert refused == "cursor"
+        assert client.next_batch_items_page("b1", BatchItemsParams { cursor: .Some(3) }, mut walk)? is .Some(_)
+        assert walk.is_done() && http.ClientStubCtrl.request_count() == 1
+    }
+    let stub: http.ClientStubConfig = stub_any(503, "{}")
+        .with_route(page_route("$PAGES_PATH?cursor=7", crawl_page("1", "")))
+    provide { http.Client.Stub(move stub) } {
+        let client: Client = Client.new(TEST_KEY)?
+        defer client.close()
+        let walk: PageWalk = PageWalk.new()
+        let status: u16 = try {
+            let _ = client.next_crawl_pages_page("c1", CrawlPagesParams { cursor: .Some(4) }, mut walk)?
+            0
+        } catch {
+            ApiError { status, .. } => status
+            _ => ?
+        }
+        assert status == 503
+        assert client.next_crawl_pages_page("c1", CrawlPagesParams { cursor: .Some(7) }, mut walk)? is .Some(_)
+        assert walk.is_done() && http.ClientStubCtrl.request_count() == 2
+    }
+}

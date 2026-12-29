@@ -1,0 +1,131 @@
+namespace olostep
+
+priv fn number(text: str) -> MetadataValue { .Number(std.json.Number { text: text.clone() }) }
+
+priv fn scrape_with(metadata: std.json.Value) -> Op {
+    .CreateScrape(ScrapeRequest { metadata: .Some(metadata.clone()), ..scrape_request() })
+}
+
+/// Sends one update and returns the body that the stub received.
+priv fn sent_patch(move patch: MetadataPatch) -> str needs { std.test.Asserts } {
+    provide { http.Client.Stub(stub_any(200, scrape_json())) } {
+        std.test.assert_eq_str("outcome", outcome_label(outcome(.UpdateScrape { id: "s1", patch })), "done")
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].method == .Post
+        if sent[0].body is .Json(data) { data.clone() } else { "" }
+    }
+}
+
+test "create sends text, number and flag metadata" {
+    let m: Metadata = Metadata.new()
+    m.set("team", .Text("growth"))
+    m.set("attempt", number("3"))
+    m.set("dry_run", .Flag(false))
+    m.set("note", .Text(""))
+    provide { http.Client.Stub(stub_any(200, scrape_json())) } {
+        assert outcome(scrape_with(m.to_json())) is .Done
+        assert http.ClientStubCtrl.requests()[0].body == .Json(r#"{"url_to_scrape":"https://example.com","metadata":{"team":"growth","attempt":3,"dry_run":false,"note":""}}"#)
+    }
+}
+
+test "set replaces an earlier value of the same key" {
+    let m: Metadata = Metadata.new()
+    m.set("a", .Text("1"))
+    m.set("b", .Null)
+    m.set("a", .Flag(true))
+    assert m.to_json().encode() == r#"{"a":true,"b":null}"#
+}
+
+test "update merges values and removes keys with null or an empty text" {
+    let m: Metadata = Metadata.new()
+    m.set("team", .Text("sdk"))
+    m.set("attempt", number("4.5"))
+    m.set("flag", .Flag(true))
+    m.set("owner", .Null)
+    m.clear_key("old")
+    assert sent_patch(.Merge(m)) == r#"{"metadata":{"team":"sdk","attempt":4.5,"flag":true,"owner":null,"old":""}}"#
+}
+
+test "update clears all metadata" {
+    assert sent_patch(.Clear) == r#"{"metadata":null}"#
+}
+
+test "update accepts an idempotency key" {
+    provide { http.Client.Stub(stub_any(200, scrape_json())) } {
+        assert outcome(.UpdateScrape { id: "s1", patch: .Clear }, with_key("k-3")) is .Done
+        assert http.ClientStubCtrl.requests()[0].headers.get("Idempotency-Key") == .Some("k-3")
+    }
+}
+
+test "create refuses null, a non-object, nested values and malformed numbers" {
+    for text in ["null", "\"\"", "[]", "1", r#"{"a":null}"#, r#"{"a":[]}"#, r#"{"a":{}}"#] {
+        assert_refused(scrape_with(std.json.Value.parse(text)?), "metadata")
+    }
+    // The encoder would write each of these as `null`, and `null` removes the key.
+    for text in ["abc", " 1", "1 ", "1\n", "\t1", "01", "+1", "1.", "1e999"] {
+        let m: Metadata = Metadata.new()
+        m.set("a", number(text))
+        assert_refused(scrape_with(m.to_json()), "metadata")
+        assert_refused(.UpdateScrape { id: "s1", patch: .Merge(m) }, "metadata")
+    }
+}
+
+test "a batch item takes text metadata only" {
+    for as_number in [true, false] {
+        let m: Metadata = Metadata.new()
+        m.set("a", if as_number { number("5") } else { .Flag(false) })
+        let item: BatchItem = BatchItem { url: EXAMPLE_URL, metadata: .Some(m.to_json()) }
+        assert_refused(.CreateBatch(BatchRequest { items: [item] }), "metadata")
+    }
+    let m: Metadata = Metadata.new()
+    m.set("a", .Text("5"))
+    let item: BatchItem = BatchItem { url: EXAMPLE_URL, metadata: .Some(m.to_json()) }
+    provide { http.Client.Stub(stub_any(500, "{}")) } {
+        assert outcome_label(outcome(.CreateBatch(BatchRequest { items: [item] }))) == "api 500"
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+/// Metadata with one key and one text value of the given lengths, in two-byte characters.
+priv fn sized(key_chars: u64, text_chars: u64) -> Metadata {
+    let key: str = ""
+    for _ in 0..key_chars { key.push("ü") }
+    let text: str = ""
+    for _ in 0..text_chars { text.push("ü") }
+    let m: Metadata = Metadata.new()
+    m.set(key, .Text(text))
+    m
+}
+
+priv fn with_keys(count: u64) -> Metadata {
+    let m: Metadata = Metadata.new()
+    for i in 0..count { m.set("k$i", .Flag(true)) }
+    m
+}
+
+test "metadata limits count keys and characters" {
+    check_metadata(sized(40, 500).to_json(), false)?
+    check_metadata(with_keys(50).to_json(), false)?
+    let brackets: Metadata = Metadata.new()
+    brackets.set("a[0", .Flag(true))
+    let closing: Metadata = Metadata.new()
+    closing.set("a]", .Flag(true))
+    for m in [sized(41, 1), sized(1, 501), with_keys(51), brackets, closing] {
+        assert_refused(scrape_with(m.to_json()), "metadata")
+        assert_refused(.UpdateScrape { id: "s1", patch: .Merge(m.clone()) }, "metadata")
+    }
+}
+
+test "every create request checks its metadata" {
+    let bad: Option<std.json.Value> = .Some(.Null)
+    let item: BatchItem = BatchItem { url: EXAMPLE_URL }
+    let ops: Vec<Op> = [
+        .CreateBatch(BatchRequest { items: [item.clone()], metadata: bad.clone() })
+        .CreateBatch(BatchRequest { items: [BatchItem { url: EXAMPLE_URL, metadata: bad.clone() }] })
+        .CreateCrawl(CrawlRequest { start_url: EXAMPLE_URL, metadata: bad.clone() })
+        .CreateMap(MapRequest { url: EXAMPLE_URL, metadata: bad.clone() })
+        .CreateAnswer(AnswerRequest { task: "t", metadata: bad.clone() })
+        .CreateSearch(SearchRequest { query: .Some("q"), metadata: bad.clone() })
+    ]
+    for op in ops { assert_refused(op, "metadata") }
+}

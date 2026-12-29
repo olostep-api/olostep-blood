@@ -1,0 +1,178 @@
+/// Helpers that the test files share. No test here sends anything over a network.
+namespace olostep
+
+priv const TEST_KEY: str = "test-key"
+priv const EXAMPLE_URL: str = "https://example.com"
+
+/// How far the working folder of a test run may lie below the repository root.
+priv const MAX_PARENT_FOLDERS: u64 = 2
+priv const PARENT_FOLDER: str = ".."
+
+/// Reads a file by its path from the repository root. Tests of every workspace member run in the
+/// folder where `blood test` started, so this also looks in the parent folders.
+priv fn read_repository_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let candidate: str = path.clone()
+    for _ in 0..MAX_PARENT_FOLDERS {
+        if std.sys.Fs.exists(candidate)? { break }
+        candidate = std.path.join(PARENT_FOLDER, candidate)
+    }
+    std.sys.Fs.read_text(candidate)?
+}
+
+/// One call of the public API.
+priv enum Op {
+    CreateScrape(ScrapeRequest)
+    GetScrape(str)
+    UpdateScrape { id: str, patch: MetadataPatch }
+    CreateBatch(BatchRequest)
+    CancelBatch(str)
+    ListBatchItems { id: str, params: BatchItemsParams }
+    CreateCrawl(CrawlRequest)
+    CreateMap(MapRequest)
+    CreateAnswer(AnswerRequest)
+    CreateSearch(SearchRequest)
+    Retrieve(RetrieveParams)
+    Raw(RawRequest)
+}
+
+/// How one call ended.
+priv enum Outcome {
+    Done
+    Api(ApiError)
+    Decode(DecodeError)
+    Transport(TransportError)
+    Validation(ValidationError)
+    Timeout(TimeoutError)
+}
+
+priv fn run_op(client: Client, op: Op, options: CallOptions)
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    match op {
+        .CreateScrape(body) => { let _ = client.create_scrape(body, options)? }
+        .GetScrape(id) => { let _ = client.get_scrape(id, options)? }
+        .UpdateScrape { id, patch } => { let _ = client.update_scrape_metadata(id, patch, options)? }
+        .CreateBatch(body) => { let _ = client.create_batch(body, options)? }
+        .CancelBatch(id) => { let _ = client.cancel_batch(id, options)? }
+        .ListBatchItems { id, params } => { let _ = client.list_batch_items(id, params, options)? }
+        .CreateCrawl(body) => { let _ = client.create_crawl(body, options)? }
+        .CreateMap(body) => { let _ = client.create_map(body, options)? }
+        .CreateAnswer(body) => { let _ = client.create_answer(body, options)? }
+        .CreateSearch(body) => { let _ = client.create_search(body, options)? }
+        .Retrieve(params) => { let _ = client.retrieve(params, options)? }
+        .Raw(request) => { let _ = client.raw_request(request, options)? }
+    }
+}
+
+/// Runs `op` with a fresh client and reports how it ended.
+priv fn outcome(op: Op, options: CallOptions = CallOptions {}) -> Outcome needs { http.Client } {
+    try {
+        let client: Client = Client.new(TEST_KEY)?
+        defer client.close()
+        run_op(client, op, options)?
+        .Done
+    } catch {
+        ApiError { status, id, code, error_type, title, detail, message, request_id, retry_after, errors, raw } =>
+            .Api(ApiError { status, id, code, error_type, title, detail, message, request_id, retry_after, errors, raw })
+        DecodeError { status, detail } => .Decode(DecodeError { status, detail })
+        TransportError { detail, retryable } => .Transport(TransportError { detail, retryable })
+        ValidationError { field, detail } => .Validation(ValidationError { field, detail })
+        TimeoutError { phase } => .Timeout(TimeoutError { phase })
+    }
+}
+
+/// Names the outcome, and the field for a refused value.
+priv fn outcome_label(o: Outcome) -> str {
+    match o {
+        .Done => "done"
+        .Api(e) => "api ${e.status}"
+        .Decode(e) => "decode ${e.detail}"
+        .Transport(e) => "transport ${e.detail}"
+        .Validation(e) => "validation ${e.field}"
+        .Timeout(e) => "timeout ${e.phase}"
+    }
+}
+
+/// Prints the outcome as a caller would print the error.
+priv fn outcome_text(o: Outcome) -> str {
+    match o {
+        .Done => "done"
+        .Api(e) => "$e"
+        .Decode(e) => "$e"
+        .Transport(e) => "$e"
+        .Validation(e) => "$e"
+        .Timeout(e) => "$e"
+    }
+}
+
+/// Runs `op` against a stub that would answer anything, and asserts that the SDK refuses `field`
+/// before it sends a request.
+priv fn assert_refused(op: Op, field: str, options: CallOptions = CallOptions {}) needs { std.test.Asserts } {
+    provide { http.Client.Stub(stub_any(200, scrape_json())) } {
+        std.test.assert_eq_str("refused field", outcome_label(outcome(op, options)), "validation $field")
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+priv fn scrape_json() -> str {
+    r#"{"id":"s1","object":"scrape","created":1,"url":"https://example.com","retrieve_id":"r1","result":{},"metadata":{}}"#
+}
+
+/// A stub that answers every request with `status` and `body`.
+priv fn stub_any(status: u16, body: str) -> http.ClientStubConfig {
+    http.ClientStubConfig.empty().with_default_reply(.Ok { status, body: std.bytes.of_str(body) })
+}
+
+/// A stub that answers every request with one header.
+priv fn stub_with_header(status: u16, name: str, value: str, body: str) -> http.ClientStubConfig fails { http.InvalidHeader } {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    headers.set(name, value)?
+    http.ClientStubConfig.empty().with_default_reply(.Ok { status, headers, body: std.bytes.of_str(body) })
+}
+
+/// A stub that fails every request before a response.
+priv fn stub_failure(move kind: http.RequestError) -> http.ClientStubConfig {
+    http.ClientStubConfig.empty().with_default_reply(.Err { kind })
+}
+
+priv fn scrape_request() -> ScrapeRequest { ScrapeRequest { url_to_scrape: EXAMPLE_URL } }
+
+priv fn with_key(key: str) -> CallOptions { CallOptions { idempotency_key: .Some(key.clone()) } }
+
+/// Compares two JSON values. The order of object keys does not count; the order of list items does.
+priv fn json_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Object { keys, values } => {
+            if !b.is_object() || b.len() != a.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(other) = b.get_view(keys.get(i)) else { return false }
+                if !json_equal(values.get(i), other) { return false }
+            }
+            true
+        }
+        .List { items } => {
+            if !b.is_array() || b.len() != items.len() { return false }
+            for i in 0..items.len() {
+                let .Some(other) = b.at_view(i) else { return false }
+                if !json_equal(items.get(i), other) { return false }
+            }
+            true
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => a == b
+    }
+}
+
+test "json_equal ignores key order and keeps list order" {
+    let a: std.json.Value = std.json.Value.parse(r#"{"x":1,"y":[1,{"a":null,"b":2}]}"#)?
+    assert json_equal(a, std.json.Value.parse(r#"{"y":[1,{"b":2,"a":null}],"x":1}"#)?)
+    for other in [
+        r#"{"x":1}"#
+        r#"{"x":1,"y":[{"a":null,"b":2},1]}"#
+        r#"{"x":1,"y":[1,{"a":null,"b":2}],"z":0}"#
+        r#"{"x":1,"y":[1,{"a":null,"b":"2"}]}"#
+        r#"{"x":1,"y":[1,{"a":null,"c":2}]}"#
+    ] {
+        assert !json_equal(a, std.json.Value.parse(other)?)
+    }
+}

@@ -1,0 +1,239 @@
+namespace olostep
+
+priv const ONE_CHUNK_BYTE: u64 = 1
+
+/// Turns every status outside 2xx into a failure, as a caller's own layer can.
+priv layer FailOnStatus: http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let opened: http.OpenedResponse = http.Client.open(req)?
+        if opened.is_ok() { return opened }
+        let (status, headers, body) = opened.into_parts()
+        defer http.Client.close_body_quiet(move body)
+        let chunk: http.ClientBodyChunk = http.Client.read_body(mut body, req.max_response_bytes)?
+        fail http.ClientError.Response { method: req.method, url: req.url.clone(), status, headers, body: chunk.data, kind: .Status }
+    }
+    ..
+}
+
+test "a create call sends one POST with the key, the limits and a JSON body" {
+    provide { http.Client.Stub(stub_any(200, scrape_json())) } {
+        let client: Client = Client.new(TEST_KEY)?
+        defer client.close()
+        let scrape: Scrape = client.create_scrape(scrape_request(), with_key("k-1"))?
+        assert scrape.id == "s1" && !scrape.idempotent_replayed
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].method == .Post
+        assert sent[0].url == "https://api.olostep.com/v1/scrapes"
+        assert sent[0].headers.get("Authorization") == .Some("Bearer test-key")
+        assert sent[0].headers.get("Accept") == .Some("application/json")
+        assert sent[0].headers.get("User-Agent") == .Some("olostep-blood/0.1.0")
+        assert sent[0].headers.get("Idempotency-Key") == .Some("k-1")
+        assert sent[0].body == .Json(r#"{"url_to_scrape":"https://example.com"}"#)
+        assert sent[0].max_response_bytes == 33_554_432
+        assert sent[0].timeout == http.ClientTimeout { total_ms: 90_000 }
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "a call without a key sends no Idempotency-Key, and a caller timeout replaces the default" {
+    provide { http.Client.Stub(stub_any(200, scrape_json())) } {
+        let timeout: http.ClientTimeout = http.ClientTimeout { connect_ms: 1, headers_ms: 2, total_ms: 3, idle_ms: 4 }
+        assert outcome(.CreateScrape(scrape_request()), CallOptions { timeout: .Some(timeout) }) is .Done
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].headers.get("Idempotency-Key") is .None
+        assert sent[0].timeout == timeout
+    }
+}
+
+test "an Idempotency-Key must be usable and supported" {
+    for key in ["", "  ", "\t", "a\r\nX: y", "a\u{0}"] {
+        assert_refused(.CreateScrape(scrape_request()), "idempotency_key", with_key(key))
+    }
+    let unsupported: Vec<Op> = [
+        .GetScrape("s1")
+        .CancelBatch("b1")
+        .ListBatchItems { id: "b1", params: BatchItemsParams {} }
+        .Retrieve(RetrieveParams { retrieve_id: "r1" })
+    ]
+    for op in unsupported { assert_refused(op, "idempotency_key", with_key("k-1")) }
+}
+
+test "Idempotent-Replayed reaches the response" {
+    provide { http.Client.Stub(stub_with_header(200, "idempotent-replayed", "true", scrape_json())?) } {
+        let client: Client = Client.new(TEST_KEY)?
+        defer client.close()
+        assert client.create_scrape(scrape_request(), with_key("k-1"))?.idempotent_replayed
+    }
+}
+
+test "every timeout phase becomes TimeoutError" {
+    let phases: Vec<http.TimeoutPhase> = [.Connect, .Header, .Idle, .Total]
+    for phase in phases {
+        provide { http.Client.Stub(stub_failure(.Timeout(phase))) } {
+            assert outcome(.CreateScrape(scrape_request())) is .Timeout(e) && e.phase == phase
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "every other request failure becomes TransportError with fixed text" {
+    let secret: str = "https://api.olostep.com/?token=test-key"
+    let cases: Vec<(http.RequestError, str, bool)> = [
+        (.InvalidUrl(secret.clone()), "request URL is invalid", false)
+        (.InvalidHeader(.BadValueByte { name: secret.clone(), at: 0, byte: 0 }), "request header is invalid", false)
+        (.Insecure, "transport refuses plain http", false)
+        (.PrivateAddress { host: secret.clone(), addr: "10.0.0.1" }, "transport refuses a private address", false)
+        (.Downgrade(secret.clone()), "redirect downgrades https to http", false)
+        (.BadRedirect(secret.clone()), "redirect is invalid", false)
+        (.TooManyRedirects(3), "too many redirects", false)
+        (.Connect(secret.clone()), "connection failed", true)
+        (.Dns { host: secret.clone(), detail: secret.clone() }, "DNS lookup failed", true)
+        (.Tls { kind: .Expired, detail: secret.clone() }, "TLS failed", false)
+        (.Cancelled, "request was cancelled", false)
+        (.BodyRead(secret.clone()), "response body ended early", false)
+        (.Transport(secret.clone()), "HTTP exchange failed", false)
+    ]
+    for (kind, detail, retryable) in cases {
+        provide { http.Client.Stub(stub_failure(kind.clone())) } {
+            let got: Outcome = outcome(.CreateScrape(scrape_request()))
+            assert got is .Transport(e) && e.detail == detail && e.retryable == retryable
+            assert outcome_text(got) == "transport error: $detail"
+        }
+    }
+}
+
+test "a failure in the middle of the body becomes TransportError and closes the body" {
+    let reply: http.StubReply = .BodyErr { status: 200, prefix: std.bytes.of_str("{\"id\":"), kind: .BodyRead("reset") }
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(reply).with_chunk_size(ONE_CHUNK_BYTE)) } {
+        assert outcome_label(outcome(.CreateScrape(scrape_request()))) == "transport response body ended early"
+        assert http.ClientStubCtrl.request_count() == 1
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "a body that arrives byte by byte decodes" {
+    provide { http.Client.Stub(stub_any(200, scrape_json()).with_chunk_size(ONE_CHUNK_BYTE)) } {
+        assert outcome(.GetScrape("s1")) is .Done
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+/// Pads a valid scrape with trailing spaces to exactly `len` bytes.
+priv fn padded_scrape(len: u64) -> Vec<u8> {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    body.push_str(scrape_json())
+    let blanks: Vec<u8> = Vec.filled(len - body.len(), ' ')
+    body.push_bytes(blanks)
+    body.into_vec()
+}
+
+test "a body over 32 MiB becomes TransportError" {
+    let reply: http.StubReply = .Ok { status: 200, body: padded_scrape(MAX_RESPONSE_BYTES + 1) }
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(reply)) } {
+        assert outcome_label(outcome(.GetScrape("s1"))) == "transport response body exceeds 33554432 bytes"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "a body of exactly 32 MiB decodes" {
+    let reply: http.StubReply = .Ok { status: 200, body: padded_scrape(MAX_RESPONSE_BYTES) }
+    provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(reply)) } {
+        assert outcome(.GetScrape("s1")) is .Done
+    }
+}
+
+test "a stacked retry layer never sends a POST twice" {
+    let config: http.RetryConfig = http.RetryConfig.backoff(http.BackoffOptions { attempts: 3, base_ms: 1, jitter: false })
+    provide { http.Client.Stub(stub_any(503, "{}")), http.Client.Retry(config), std.sys.Clock.Test } {
+        assert outcome_label(outcome(.CreateScrape(scrape_request()), with_key("k-1"))) == "api 503"
+        assert http.ClientStubCtrl.request_count() == 1
+        // The same layer does resend a GET, so the count above proves something.
+        http.ClientStubCtrl.clear_requests()
+        assert outcome_label(outcome(.GetScrape("s1"))) == "api 503"
+        assert http.ClientStubCtrl.request_count() == 3
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "the SDK itself sends each request once" {
+    for status in [408u16, 429, 500, 503] {
+        provide { http.Client.Stub(stub_any(status, "{}")) } {
+            assert outcome_label(outcome(.GetScrape("s1"))) == "api $status"
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "a stacked layer that fails on a status still gives ApiError" {
+    let body: str = r#"{"object":"error","id":"e1","code":"c1","type":"t1","status":402,"title":"T"}"#
+    provide { http.Client.Stub(stub_with_header(402, "x-request-id", "req-1", body)?), FailOnStatus } {
+        let got: Outcome = outcome(.CreateScrape(scrape_request()))
+        assert got is .Api(e) && e.status == 402 && e.code == "c1" && e.request_id == "req-1"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "no error text shows the key, a header or the body" {
+    let body: str = r#"{"object":"error","id":"e1","code":"c1","type":"t1","status":401,"title":"key test-key","detail":"Bearer test-key","message":"test-key","errors":[{"field":"f","message":"test-key"}]}"#
+    let replies: Vec<http.StubReply> = [
+        .Ok { status: 401, body: std.bytes.of_str(body) }
+        .Ok { status: 401, body: std.bytes.of_str("Bearer test-key") }
+        .Ok { status: 200, body: std.bytes.of_str("Bearer test-key") }
+        .Ok { status: 200, body: std.bytes.of_str(r#"{"id":{"echo":"test-key"}}"#) }
+        .Err { kind: .Transport("https://api.olostep.com Bearer test-key") }
+        .Err { kind: .Connect("https://api.olostep.com Bearer test-key") }
+        .Err { kind: .Timeout(.Total) }
+    ]
+    for reply in replies {
+        provide { http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(reply.clone())) } {
+            let got: Outcome = outcome(.CreateScrape(scrape_request()), with_key("private-idempotency-key"))
+            let text: str = outcome_text(got)
+            assert !(got is .Done)
+            assert !text.contains(TEST_KEY) && !text.contains("Bearer") && !text.contains("private-idempotency-key")
+            assert !text.contains("olostep.com")
+        }
+    }
+    let field: FieldError = FieldError { field: "f", message: "test-key" }
+    assert "$field" == "invalid field f"
+}
+
+test "raw_request sends any method, query and body and keeps the response" {
+    let body: str = r#"{"items":[1,2]}"#
+    provide { http.Client.Stub(stub_with_header(201, "x-extra", "yes", body)?) } {
+        let client: Client = Client.new(TEST_KEY)?
+        defer client.close()
+        let request: RawRequest = RawRequest {
+            method: .Patch
+            path: "/v1/monitors/m%201"
+            query: [("tag", "a&b=c"), ("tag", "ü"), ("empty", "")]
+            body: .Some(std.json.Value.parse(r#"{"b":1,"a":null}"#)?)
+        }
+        let got: RawResponse = client.raw_request(request, with_key("k-2"))?
+        assert got.status == 201 && got.headers.get("X-Extra") == .Some("yes")
+        assert got.raw.encode() == body && !got.idempotent_replayed
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].method == .Patch
+        assert sent[0].url == "https://api.olostep.com/v1/monitors/m%201?tag=a%26b%3Dc&tag=%C3%BC&empty="
+        assert sent[0].body == .Json(r#"{"b":1,"a":null}"#)
+        assert sent[0].headers.get("Authorization") == .Some("Bearer test-key")
+        assert sent[0].headers.get("Idempotency-Key") == .Some("k-2")
+        assert sent[0].max_response_bytes == MAX_RESPONSE_BYTES
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "raw_request reads an empty body as null, accepts any JSON and maps errors" {
+    let request: Op = .Raw(RawRequest { method: .Delete, path: "/v1/files/f1" })
+    provide { http.Client.Stub(stub_any(204, "")) } {
+        let client: Client = Client.new(TEST_KEY)?
+        defer client.close()
+        let got: RawResponse = client.raw_request(RawRequest { method: .Delete, path: "/v1/files/f1" })?
+        assert got.status == 204 && got.raw.is_null()
+        assert http.ClientStubCtrl.requests()[0].body is .Empty
+    }
+    provide { http.Client.Stub(stub_any(200, "[1]")) } { assert outcome(request) is .Done }
+    provide { http.Client.Stub(stub_any(200, "[1")) } { assert outcome(request) is .Decode(_) }
+    provide { http.Client.Stub(stub_any(404, "{}")) } { assert outcome_label(outcome(request)) == "api 404" }
+}

@@ -1,0 +1,84 @@
+namespace olostep
+
+priv fn error_for(status: u16, body: str) -> ApiError {
+    api_error(status, http.ClientHeaders.new(), body)
+}
+
+test "ApiError reads the standard envelope" {
+    let body: str = r#"{"object":"error","id":"err_1","code":"credits_exhausted","type":"billing_error","status":402,"title":"No credits","detail":"Buy credits","retry_after":1.5,"errors":[{"field":"url","message":"bad"},{"field":"limit","message":"big"}],"future_field":1}"#
+    provide { http.Client.Stub(stub_with_header(402, "x-request-id", "req-9", body)?) } {
+        let got: Outcome = outcome(.CreateScrape(scrape_request()))
+        let .Api(e) = got else {
+            std.test.fail_msg("expected ApiError")
+            return
+        }
+        assert e.status == 402 && e.id == "err_1" && e.code == "credits_exhausted"
+        assert e.error_type == "billing_error" && e.title == "No credits" && e.detail == "Buy credits"
+        assert e.message == "" && e.request_id == "req-9" && e.retry_after == .Some(1.5)
+        assert e.errors.len() == 2 && e.errors[1].field == "limit" && e.errors[1].message == "big"
+        assert e.raw.encode() == body
+        assert "$e" == "Olostep API error: HTTP 402, code credits_exhausted, type billing_error"
+        assert http.ClientStubCtrl.request_count() == 1 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "ApiError reads older bodies" {
+    assert error_for(400, r#"{"message":"m"}"#).message == "m"
+    assert error_for(400, r#"{"error":"e"}"#).message == "e"
+    assert error_for(400, r#"{"error":{"message":"n"}}"#).message == "n"
+    assert error_for(400, r#"{"message":7,"error":[]}"#).message == ""
+}
+
+test "ApiError keeps a body that is not the envelope" {
+    let html: ApiError = error_for(502, "<html>bad gateway</html>")
+    assert html.status == 502 && html.code == "" && html.errors.is_empty()
+    assert html.raw == .Str("<html>bad gateway</html>")
+    assert "$html" == "Olostep API error: HTTP 502"
+    let binary: Vec<u8> = [0xff, 0xfe]
+    assert api_error(500, http.ClientHeaders.new(), binary).raw.is_null()
+    assert error_for(500, "[1,2]").raw.encode() == "[1,2]"
+    assert error_for(500, r#"{"code":1,"errors":{"field":"x"},"retry_after":"soon"}"#).code == ""
+}
+
+test "ApiError keeps an empty body as an empty text" {
+    provide { http.Client.Stub(stub_any(503, "")) } {
+        let got: Outcome = outcome(.GetScrape("s1"))
+        assert got is .Api(e) && e.status == 503 && e.raw == .Str("") && e.message == ""
+        assert outcome_text(got) == "Olostep API error: HTTP 503"
+    }
+}
+
+test "ApiError takes the delay from the body first, then from a numeric header" {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    headers.set("retry-after", " 12 ")?
+    assert api_error(429, headers, "{}").retry_after == .Some(12.0)
+    assert api_error(429, headers, r#"{"retry_after":3}"#).retry_after == .Some(3.0)
+    assert api_error(429, headers, r#"{"retry_after":-3}"#).retry_after == .Some(12.0)
+    for text in ["Wed, 21 Oct 2026 07:28:00 GMT", "-1", "nan", "inf"] {
+        headers.set("retry-after", text)?
+        assert api_error(429, headers, "{}").retry_after is .None
+    }
+}
+
+test "the other errors print their safe facts" {
+    let timeout: TimeoutError = TimeoutError { phase: .Total }
+    assert "$timeout" == "request timed out: TimeoutPhase.Total"
+    let pagination: PaginationError = PaginationError { reason: PAGINATION_REPEATED_CURSOR, next_cursor: "7" }
+    assert "$pagination" == "pagination stopped: repeated cursor"
+    let wait: WaitTimeoutError = WaitTimeoutError { id: "b1", waited_ms: 5, last_status: "in_progress" }
+    assert "$wait" == "wait budget ran out after 5 ms with status in_progress"
+    let state: JobStateError = JobStateError { id: "b1", status: "failed", raw: .Str("private") }
+    assert "$state" == "job stopped with status failed"
+}
+
+test "error formatting omits unsafe server labels and newlines" {
+    let reflected: ApiError = error_for(401, r#"{"code":"Bearer test-key\nline2","type":"bad value","errors":[{"field":"url\nbad","message":"m"}]}"#)
+    assert "$reflected" == "Olostep API error: HTTP 401"
+    assert "${reflected.errors[0]}" == "invalid field"
+    let wait: WaitTimeoutError = WaitTimeoutError { id: "b1", waited_ms: 5, last_status: "Bearer secret\n" }
+    assert "$wait" == "wait budget ran out after 5 ms"
+    let state: JobStateError = JobStateError { id: "b1", status: "failed\nline2", raw: .Null }
+    assert "$state" == "job stopped with unexpected status"
+    let good_field: FieldError = FieldError { field: "items[0].url", message: "bad" }
+    assert "$good_field" == "invalid field items[0].url"
+}

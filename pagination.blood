@@ -1,0 +1,165 @@
+/// Page walks over batch items and crawl pages.
+///
+/// You pull one page at a time and always receive a page before the walk judges its cursor. A
+/// cursor that the walk cannot use fails [[PaginationError]] on the next call.
+namespace olostep
+
+/// The largest page budget of one walk.
+pub const MAX_PAGES: u64 = 100
+
+/// The API returned a cursor that the walk already used.
+pub const PAGINATION_REPEATED_CURSOR: str = "repeated cursor"
+
+/// The walk read as many pages as its budget allows, and more pages exist.
+pub const PAGINATION_BUDGET_EXHAUSTED: str = "page budget exhausted"
+
+/// The API returned a cursor that it cannot accept back: a fraction, or a number outside
+/// -(2^53-1) to 2^53-1.
+pub const PAGINATION_INVALID_CURSOR: str = "invalid cursor"
+
+priv const INPUT_WALK_MAX_PAGES: str = "max_pages"
+
+/// The state of one walk. Use a new value for each walk.
+pub struct PageWalk {
+    priv next: Option<i64> = .None
+    priv seen: Vec<i64> = []
+    priv fetched: u64 = 0
+    priv finished: bool = false
+    priv stop: Option<PaginationError> = .None
+    priv max_pages: u64 = MAX_PAGES
+}
+
+/// Starts at the first page, or at the cursor of the list parameters.
+pub fn PageWalk.new() -> PageWalk { PageWalk {} }
+
+/// Starts at `cursor`, for example to resume a walk that ran out of budget. It wins over the cursor
+/// of the list parameters.
+pub fn PageWalk.starting_at(cursor: i64) -> PageWalk { PageWalk { next: .Some(cursor) } }
+
+/// Sets the page budget, from 1 to [[MAX_PAGES]].
+pub fn PageWalk.with_max_pages(move walk: PageWalk, max_pages: u64) -> PageWalk fails { ValidationError } {
+    check_range(INPUT_WALK_MAX_PAGES, .Some(max_pages), 1, MAX_PAGES)?
+    walk.max_pages = max_pages
+    walk
+}
+
+/// Whether the walk received the last page. A walk that stopped early is not done.
+pub fn PageWalk.is_done(walk: PageWalk) -> bool { walk.finished }
+
+/// Reads the next page of batch items, or returns `.None` after the last page. A failed request
+/// leaves the walk where it was, so you can call again. An empty page with cursor 0 is the last one.
+pub fn Client.next_batch_items_page(
+    c: Client
+    id: str
+    params: BatchItemsParams
+    mut walk: PageWalk
+    options: CallOptions = CallOptions {}
+) -> Option<BatchItemsPage>
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError, PaginationError }
+{
+    if walk.finished { return .None }
+    let cursor: Option<i64> = walk_cursor(walk, params.cursor)?
+    let page: BatchItemsPage = c.list_batch_items(id, BatchItemsParams { cursor, ..params.clone() }, options)?
+    let ended: bool = page.items.is_empty() && page.cursor == .Some(0)
+    walk_advance(mut walk, cursor, page.raw, ended)
+    .Some(page)
+}
+
+/// Reads the next page of crawl pages, or returns `.None` after the last page. A failed request
+/// leaves the walk where it was, so you can call again.
+pub fn Client.next_crawl_pages_page(
+    c: Client
+    id: str
+    params: CrawlPagesParams
+    mut walk: PageWalk
+    options: CallOptions = CallOptions {}
+) -> Option<CrawlPagesPage>
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError, PaginationError }
+{
+    if walk.finished { return .None }
+    let cursor: Option<i64> = walk_cursor(walk, params.cursor)?
+    let page: CrawlPagesPage = c.list_crawl_pages(id, CrawlPagesParams { cursor, ..params.clone() }, options)?
+    walk_advance(mut walk, cursor, page.raw, false)
+    .Some(page)
+}
+
+/// Collects the items of all pages. A failure drops the items collected so far; pull the pages
+/// yourself with [[Client.next_batch_items_page]] to keep them.
+pub fn Client.collect_batch_items(
+    c: Client
+    id: str
+    params: BatchItemsParams = BatchItemsParams {}
+    max_pages: u64 = MAX_PAGES
+    options: CallOptions = CallOptions {}
+) -> Vec<std.json.Value>
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError, PaginationError }
+{
+    let walk: PageWalk = PageWalk.new().with_max_pages(max_pages)?
+    let out: Vec<std.json.Value> = []
+    while c.next_batch_items_page(id, params, mut walk, options)? is .Some(page) {
+        out.append_move(page.items)
+    }
+    out
+}
+
+/// Collects the pages of all crawl pages. A failure drops the pages collected so far; pull them
+/// yourself with [[Client.next_crawl_pages_page]] to keep them.
+pub fn Client.collect_crawl_pages(
+    c: Client
+    id: str
+    params: CrawlPagesParams = CrawlPagesParams {}
+    max_pages: u64 = MAX_PAGES
+    options: CallOptions = CallOptions {}
+) -> Vec<std.json.Value>
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError, PaginationError }
+{
+    let walk: PageWalk = PageWalk.new().with_max_pages(max_pages)?
+    let out: Vec<std.json.Value> = []
+    while c.next_crawl_pages_page(id, params, mut walk, options)? is .Some(page) {
+        out.append_move(page.pages)
+    }
+    out
+}
+
+/// Returns the cursor to send, or fails with the reason that the last page left behind. It leaves
+/// the walk unchanged, so a request that fails can run again.
+priv fn walk_cursor(walk: PageWalk, first: Option<i64>) -> Option<i64> fails { PaginationError } {
+    if walk.stop is .Some(stop) { fail stop.clone() }
+    if walk.fetched == 0 && walk.next is .None { first } else { walk.next }
+}
+
+/// Records the cursor `sent` of a page that arrived, and judges the cursor of that page before the
+/// caller receives it.
+priv fn walk_advance(mut walk: PageWalk, sent: Option<i64>, raw: std.json.Value, ended: bool) {
+    walk.fetched += 1
+    if sent is .Some(cursor) {
+        if !walk.seen.contains(cursor) { walk.seen.push(cursor) }
+    }
+    let field: Option<view std.json.Value> = optional_field(raw, FIELD_CURSOR)
+    let .Some(value) = field else {
+        walk.finished = true
+        return
+    }
+    if ended {
+        walk.finished = true
+        return
+    }
+    let text: str = value.encode()
+    let .Some(cursor) = whole_i64(value) else {
+        walk.stop = .Some(PaginationError { reason: PAGINATION_INVALID_CURSOR, next_cursor: text })
+        return
+    }
+    if walk.seen.contains(cursor) {
+        walk.stop = .Some(PaginationError { reason: PAGINATION_REPEATED_CURSOR, next_cursor: "$cursor" })
+        return
+    }
+    if walk.fetched >= walk.max_pages {
+        walk.stop = .Some(PaginationError { reason: PAGINATION_BUDGET_EXHAUSTED, next_cursor: "$cursor" })
+        return
+    }
+    walk.next = .Some(cursor)
+}

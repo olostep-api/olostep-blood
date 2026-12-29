@@ -1,0 +1,191 @@
+/// Private readers over a decoded response. A required reader fails [[DecodeError]] with the field
+/// name, and never with the value.
+namespace olostep
+
+// Field names that more than one resource uses.
+priv const FIELD_ID: str = "id"
+priv const FIELD_OBJECT: str = "object"
+priv const FIELD_STATUS: str = "status"
+priv const FIELD_CREATED: str = "created"
+priv const FIELD_METADATA: str = "metadata"
+priv const FIELD_URL: str = "url"
+priv const FIELD_CURSOR: str = "cursor"
+priv const FIELD_RESULT: str = "result"
+
+/// The largest integer that every JSON implementation keeps exactly: 2^53-1.
+priv const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991
+
+/// The number of digits of [[MAX_SAFE_INTEGER]].
+priv const MAX_SAFE_DIGITS: u64 = 16
+
+/// Bounds a decimal exponent, so the arithmetic on it stays in range.
+priv const MAX_DECIMAL_EXPONENT: i64 = 1_099_511_627_776
+
+priv const MINUS_SIGN: str = "-"
+priv const PLUS_SIGN: str = "+"
+
+priv fn missing_field(name: str, status: u16) -> DecodeError {
+    DecodeError { status, detail: "missing field $name" }
+}
+
+priv fn wrong_type(name: str, status: u16) -> DecodeError {
+    DecodeError { status, detail: "field $name has the wrong type" }
+}
+
+/// Reads a whole number from its text, without floating point, so no fraction rounds away. It
+/// accepts every way to write a whole number, such as `2.0`, `2e0` and `20e-1`. Only integers from
+/// -(2^53-1) to 2^53-1 count.
+priv fn whole_i64(value: std.json.Value) -> Option<i64> {
+    let .Number { value: number } = value else { return .None }
+    let bytes: [u8] = number.text
+    let negative: bool = number.text.starts_with(MINUS_SIGN)
+    // The value is `significant` times ten to the power of `zeros - fraction_len`, and then
+    // times the exponent.
+    let significant: u64 = 0
+    let significant_len: u64 = 0
+    let zeros: u64 = 0
+    let fraction_len: u64 = 0
+    let in_fraction: bool = false
+    let at: u64 = if negative { 1 } else { 0 }
+    let mantissa_start: u64 = at
+    while at < bytes.len() && bytes[at] != 'e' && bytes[at] != 'E' {
+        let b: u8 = bytes[at]
+        at += 1
+        if b == '.' {
+            in_fraction = true
+            continue
+        }
+        if !std.text.is_ascii_digit(b) { return .None }
+        if in_fraction { fraction_len += 1 }
+        if b == '0' {
+            if significant != 0 { zeros += 1 }
+            continue
+        }
+        // More digits than 2^53-1 has means a fraction or a number that is too large.
+        significant_len += zeros + 1
+        if significant_len > MAX_SAFE_DIGITS { return .None }
+        significant = significant * power_of_ten(zeros + 1) + (b - '0').to_u64()
+        zeros = 0
+    }
+    if at == mantissa_start { return .None }
+    if significant == 0 { return .Some(0) }
+    let .Some(exponent) = decimal_exponent(number.text, at) else { return .None }
+    let shift: i64 = exponent + zeros.to_i64() - fraction_len.to_i64()
+    if shift < 0 || significant_len.to_i64() + shift > MAX_SAFE_DIGITS.to_i64() { return .None }
+    let whole: u64 = significant * power_of_ten(shift.to_u64())
+    if whole > MAX_SAFE_INTEGER { return .None }
+    .Some(if negative { -whole.to_i64() } else { whole.to_i64() })
+}
+
+/// Reads the exponent that starts at the `e` at byte `at` of `text`, or 0 when the number has none.
+/// An exponent beyond [[MAX_DECIMAL_EXPONENT]] reads as `.None`: no such number is a safe integer.
+priv fn decimal_exponent(text: str, at: u64) -> Option<i64> {
+    if at >= text.len() { return .Some(0) }
+    let digits: str = text[at + 1..].clone()
+    if digits.starts_with(PLUS_SIGN) { digits = digits[1..].clone() }
+    let exponent: i64 = try {
+        std.num.parse_i64(digits)?
+    } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if exponent > MAX_DECIMAL_EXPONENT || exponent < -MAX_DECIMAL_EXPONENT { .None } else { .Some(exponent) }
+}
+
+priv fn power_of_ten(exponent: u64) -> u64 {
+    let out: u64 = 1
+    for _ in 0..exponent { out *= 10 }
+    out
+}
+
+priv fn whole_u64(value: std.json.Value) -> Option<u64> {
+    match whole_i64(value) {
+        .Some(n) => if n < 0 { .None } else { .Some(n.to_u64()) }
+        .None => .None
+    }
+}
+
+/// Lends a field that must be present. An explicit `null` counts as present.
+priv fn require_field(raw: std.json.Value, name: str, status: u16) -> view std.json.Value fails { DecodeError } {
+    let .Some(field) = raw.get_view(name) else { fail missing_field(name, status) }
+    field
+}
+
+/// Lends a field that may be absent. An explicit `null` counts as absent.
+priv fn optional_field(raw: std.json.Value, name: str) -> Option<view std.json.Value> {
+    let .Some(field) = raw.get_view(name) else { return .None }
+    if field.is_null() { .None } else { .Some(field) }
+}
+
+priv fn require_str(raw: std.json.Value, name: str, status: u16) -> str fails { DecodeError } {
+    let .Some(text) = require_field(raw, name, status)?.as_str() else { fail wrong_type(name, status) }
+    text
+}
+
+priv fn require_u64(raw: std.json.Value, name: str, status: u16) -> u64 fails { DecodeError } {
+    let .Some(n) = whole_u64(require_field(raw, name, status)?) else { fail wrong_type(name, status) }
+    n
+}
+
+priv fn require_f64(raw: std.json.Value, name: str, status: u16) -> f64 fails { DecodeError } {
+    let .Some(n) = require_field(raw, name, status)?.as_f64() else { fail wrong_type(name, status) }
+    n
+}
+
+priv fn require_object(raw: std.json.Value, name: str, status: u16) -> std.json.Value fails { DecodeError } {
+    let field: view std.json.Value = require_field(raw, name, status)?
+    if !field.is_object() { fail wrong_type(name, status) }
+    field.to_owned()
+}
+
+priv fn require_list(raw: std.json.Value, name: str, status: u16) -> Vec<std.json.Value> fails { DecodeError } {
+    let field: view std.json.Value = require_field(raw, name, status)?
+    if !field.is_array() { fail wrong_type(name, status) }
+    let out: Vec<std.json.Value> = Vec.with_capacity(field.len())
+    for i in 0..field.len() {
+        if field.at_view(i) is .Some(item) { out.push(item.to_owned()) }
+    }
+    out
+}
+
+priv fn require_str_list(raw: std.json.Value, name: str, status: u16) -> Vec<str> fails { DecodeError } {
+    let field: view std.json.Value = require_field(raw, name, status)?
+    if !field.is_array() { fail wrong_type(name, status) }
+    let out: Vec<str> = Vec.with_capacity(field.len())
+    for i in 0..field.len() {
+        if field.at_view(i) is .Some(item) {
+            let .Some(text) = item.as_str() else { fail wrong_type(name, status) }
+            out.push(text)
+        }
+    }
+    out
+}
+
+priv fn optional_str(raw: std.json.Value, name: str, status: u16) -> Option<str> fails { DecodeError } {
+    let .Some(field) = optional_field(raw, name) else { return .None }
+    let .Some(text) = field.as_str() else { fail wrong_type(name, status) }
+    .Some(text)
+}
+
+/// Reads the response metadata. An absent field reads as an empty object, because older resources
+/// have none. A field of another type still fails.
+priv fn response_metadata(raw: std.json.Value, status: u16) -> std.json.Value fails { DecodeError } {
+    if raw.get_view(FIELD_METADATA) is .None { return std.json.object().finish() }
+    require_object(raw, FIELD_METADATA, status)?
+}
+
+/// Reads the `result` of an answer or a search as the API sent it, or `null` when it is absent.
+priv fn optional_result(raw: std.json.Value) -> std.json.Value {
+    match raw.get_view(FIELD_RESULT) {
+        .Some(field) => field.to_owned()
+        .None => .Null
+    }
+}
+
+/// Reads the next cursor of a page. A number that cannot go back to the API as a cursor reads as
+/// `.None` here, and the page walk reports it. A cursor that is not a number fails.
+priv fn page_cursor(raw: std.json.Value, status: u16) -> Option<i64> fails { DecodeError } {
+    let .Some(field) = optional_field(raw, FIELD_CURSOR) else { return .None }
+    if !field.is_number() { fail wrong_type(FIELD_CURSOR, status) }
+    whole_i64(field)
+}

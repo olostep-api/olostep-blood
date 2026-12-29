@@ -1,0 +1,28 @@
+/// Offline tests: a stub answers instead of the API.
+namespace quickstart
+
+priv const TEST_KEY: str = "test-key"
+priv const SCRAPES_PATH: str = "/v1/scrapes"
+
+test "the report holds the Markdown of the page" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(SCRAPES_PATH, 200, r##"{"id":"s1","object":"scrape","created":1,"url":"https://example.com","retrieve_id":"r1","result":{"markdown_content":"# Example"},"metadata":{}}"##)
+        assert report(TEST_KEY, PAGE_URL) == "# Example"
+        assert http.ClientStubCtrl.request_count() == 1
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "the report explains an API error" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(SCRAPES_PATH, 402, r#"{"object":"error","code":"credits_exhausted"}"#)
+        assert report(TEST_KEY, PAGE_URL).starts_with("The API refused the request: HTTP 402, code credits_exhausted")
+    }
+}
+
+test "a missing key sends nothing" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        assert report("", PAGE_URL) == "The value of api_key must not be empty"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
