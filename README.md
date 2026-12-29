@@ -43,7 +43,7 @@ Then run `blood pkg lock`.
 
 ## Quickstart
 
-Set `OLOSTEP_API_KEY`, and run this program with `blood run`:
+Get an API key from [Olostep.com/dashboard](https://www.olostep.com/dashboard). Set `OLOSTEP_API_KEY`, and run this program with `blood run`:
 
 ```blood
 namespace app
@@ -261,3 +261,10 @@ from the root.
 ## License
 
 [MIT](LICENSE)
+
+## Links
+
+- [Website](https://www.olostep.com)
+- Docs
+  - [SDK docs](https://docs.olostep.com/sdks/overview)
+  - [API reference](https://docs.olostep.com/get-started/welcome)
