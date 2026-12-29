@@ -1,4 +1,30 @@
-# Olostep SDK for Blood
+<h1 align="center">
+  <a href="https://www.olostep.com/"><img src="docs/assets/banner.jpg" alt="Olostep SDK for Blood — olostep.com" width="100%"></a>
+</h1>
+
+<p align="center">
+  <strong>Scrape, crawl, search and answer from Blood.</strong><br>
+  Typed effects. Linear API keys. Clean Markdown from any page.
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="docs/assets/license.svg" alt="License: MIT"></a>
+  <a href="https://github.com/anomalyco/blood"><img src="docs/assets/compiler.svg" alt="Compiler: blood 0.0.26"></a>
+  <img src="docs/assets/status.svg" alt="Status: experimental">
+</p>
+
+<p align="center">
+  <a href="https://www.olostep.com/"><img src="docs/assets/visit.svg" alt="Visit olostep.com"></a>
+  <a href="https://docs.olostep.com"><img src="docs/assets/docs.svg" alt="Read the docs"></a>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#handle-errors">Errors</a> ·
+  <a href="#test-your-code">Tests</a> ·
+  <a href="#links">Docs</a>
+</p>
 
 > [!WARNING]
 > **This SDK is experimental. Do not use it in production.** Blood and its `http` package still
