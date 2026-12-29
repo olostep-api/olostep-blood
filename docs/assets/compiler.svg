@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="148" height="24" viewBox="0 0 148 24" font-family="Arial, sans-serif">
+  <rect x=".5" y=".5" width="147" height="23" rx="5" fill="#f4f7fb" stroke="#dce4ed"/>
+  <text x="74" y="16.2" text-anchor="middle" font-size="12" fill="#475d73">Compiler<tspan dx="6" fill="#0a2540" font-weight="bold">blood 0.0.26</tspan></text>
+</svg>
