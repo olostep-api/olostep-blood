@@ -1,0 +1,154 @@
+/// The JSON that each request type sends, and the values that the SDK refuses.
+namespace olostep
+
+priv const SPEC_FILE: str = "spec/openapi.json"
+
+test "a minimal ScrapeRequest sends its URL only" {
+    assert std.json.encode(ScrapeRequest { url_to_scrape: "u" }) == r#"{"url_to_scrape":"u"}"#
+}
+
+test "a minimal BatchRequest and BatchItem send their required fields only" {
+    assert std.json.encode(BatchItem { url: "u" }) == r#"{"url":"u"}"#
+    assert std.json.encode(BatchRequest { items: [BatchItem { url: "u" }] }) == r#"{"items":[{"url":"u"}]}"#
+}
+
+test "a minimal CrawlRequest sends its start URL only" {
+    assert std.json.encode(CrawlRequest { start_url: "u" }) == r#"{"start_url":"u"}"#
+}
+
+test "a minimal MapRequest sends its URL only" {
+    assert std.json.encode(MapRequest { url: "u" }) == r#"{"url":"u"}"#
+}
+
+test "a minimal AnswerRequest sends its task only" {
+    assert std.json.encode(AnswerRequest { task: "t" }) == r#"{"task":"t"}"#
+}
+
+test "a minimal SearchRequest sends its query only" {
+    assert std.json.encode(SearchRequest { query: .Some("q") }) == r#"{"query":"q"}"#
+    assert std.json.encode(SearchRequest {}) == "{}"
+}
+
+test "a minimal search category sends its type and parameters only" {
+    let cases: Vec<(SearchCategory, str)> = [
+        (.Any, r#"{"type":"any"}"#)
+        (.People(PeopleParameters {}), r#"{"type":"people","parameters":{}}"#)
+        (.Companies(CompanyParameters {}), r#"{"type":"companies","parameters":{}}"#)
+    ]
+    for (category, text) in cases { assert std.json.encode(category) == text }
+}
+
+test "false, zero and an explicit null still reach the JSON" {
+    let crawl: CrawlRequest = CrawlRequest { start_url: "u", include_external: .Some(false), webhook: .Some(.Null) }
+    assert std.json.encode(crawl) == r#"{"start_url":"u","include_external":false,"webhook":null}"#
+    let scrape: ScrapeRequest = ScrapeRequest { url_to_scrape: "u", wait_before_scraping: .Some(0), screenshot: .Some(.Bool(false)) }
+    assert std.json.encode(scrape) == r#"{"url_to_scrape":"u","wait_before_scraping":0,"screenshot":false}"#
+}
+
+/// Lists the keys of `schema.properties` that `sent` lacks, and the keys of `sent` that the schema
+/// does not define.
+priv fn key_difference(schema: std.json.Value, sent: str) -> str fails { std.json.Bad, std.NotFound } {
+    let properties: std.json.Value = schema.get("properties")?
+    let body: std.json.Value = std.json.Value.parse(sent)?
+    let out: str = ""
+    if properties is .Object { keys, .. } {
+        for i in 0..keys.len() { if body.get_view(keys.get(i)) is .None { out.push("-${keys.get(i)} ") } }
+    }
+    if body is .Object { keys, .. } {
+        for i in 0..keys.len() { if properties.get_view(keys.get(i)) is .None { out.push("+${keys.get(i)} ") } }
+    }
+    out
+}
+
+test "each request type models every body property of the contract" {
+    provide { std.sys.Host } {
+        let paths: std.json.Value = std.json.Value.parse(read_repository_file(SPEC_FILE)?)?.get("paths")?
+        let any: Option<std.json.Value> = .Some(.Bool(true))
+        let text: Option<str> = .Some("x")
+        let list: Vec<str> = ["x"]
+        let item: BatchItem = BatchItem {
+            url: "u", custom_id: any.clone(), metadata: any.clone(), screen_size: any.clone()
+            country: text.clone(), state: text.clone(), city: text.clone()
+        }
+        let bodies: Vec<(str, str)> = [
+            (PATH_SCRAPES, std.json.encode(ScrapeRequest {
+                url_to_scrape: "u", formats: list.clone(), wait_before_scraping: .Some(1), country: text.clone()
+                remove_css_selectors: any.clone(), remove_images: .Some(true), remove_class_names: list.clone()
+                actions: [.Null], parser: any.clone(), llm_extract: any.clone(), links_on_page: any.clone()
+                screenshot: any.clone(), screen_size: any.clone(), transformer: text.clone(), metadata: any.clone()
+            }))
+            (PATH_BATCHES, std.json.encode(BatchRequest {
+                items: [item.clone()], country: text.clone(), parser: any.clone(), screen_size: any.clone()
+                links_on_page: any.clone(), metadata: any.clone(), storage: any.clone(), webhook: any.clone()
+                completion_window: text.clone()
+            }))
+            (PATH_CRAWLS, std.json.encode(CrawlRequest {
+                start_url: "u", include_urls: list.clone(), exclude_urls: list.clone(), max_pages: .Some(1)
+                max_depth: .Some(1), include_external: .Some(true), include_subdomain: .Some(true)
+                search_query: text.clone(), top_n: .Some(1), webhook: any.clone(), webhook_url: any.clone()
+                timeout: .Some(1), follow_robots_txt: .Some(true), scrape_options: any.clone(), metadata: any.clone()
+            }))
+            (PATH_MAPS, std.json.encode(MapRequest {
+                url: "u", search_query: text.clone(), top_n: .Some(1), include_subdomain: .Some(true)
+                include_urls: list.clone(), exclude_urls: list.clone(), cursor: text.clone(), metadata: any.clone()
+            }))
+            (PATH_ANSWERS, std.json.encode(AnswerRequest { task: "t", json_format: any.clone(), metadata: any.clone() }))
+            (PATH_SEARCHES, std.json.encode(SearchRequest {
+                query: text.clone(), category: .Some(.Any), limit: .Some(1), include_domains: list.clone()
+                exclude_domains: list.clone(), scrape_options: any.clone(), zero_data_retention: .Some(true), metadata: any.clone()
+            }))
+        ]
+        for (path, body) in bodies {
+            let schema: std.json.Value = paths.get(path)?.get("post")?.get("requestBody")?.get("content")?.get("application/json")?.get("schema")?
+            std.test.assert_eq_str(path, key_difference(schema, body)?, "")
+            if path == PATH_BATCHES {
+                let item_schema: std.json.Value = schema.get("properties")?.get("items")?.get("items")?
+                std.test.assert_eq_str("batch item", key_difference(item_schema, std.json.encode(item))?, "")
+            }
+        }
+        let people: PeopleParameters = PeopleParameters {
+            name: text.clone(), job_title: text.clone(), location: text.clone(), years_of_experience: .Some(1), current_employer: text.clone()
+        }
+        let companies: CompanyParameters = CompanyParameters { name: text.clone(), location: text.clone(), size: .Some(1), revenue_usd: .Some(1) }
+        let categories: std.json.Value = paths.get(PATH_SEARCHES)?.get("post")?.get("requestBody")?.get("content")?
+            .get("application/json")?.get("schema")?.get("properties")?.get("category")?.get("oneOf")?
+        let filters: Vec<str> = [std.json.encode(people), std.json.encode(companies)]
+        for i in 0..filters.len() {
+            let schema: std.json.Value = categories.at(i + 1)?.get("properties")?.get("parameters")?
+            std.test.assert_eq_str("category", key_difference(schema, filters[i])?, "")
+        }
+    }
+}
+
+test "required fields must not be empty" {
+    assert_refused(.CreateScrape(ScrapeRequest { url_to_scrape: "" }), "url_to_scrape")
+    assert_refused(.CreateBatch(BatchRequest { items: [] }), "items")
+    assert_refused(.CreateBatch(BatchRequest { items: [BatchItem { url: "" }] }), "items.url")
+    assert_refused(.CreateCrawl(CrawlRequest { start_url: "" }), "start_url")
+    assert_refused(.CreateMap(MapRequest { url: "" }), "url")
+    assert_refused(.CreateAnswer(AnswerRequest { task: "" }), "task")
+    assert_refused(.Retrieve(RetrieveParams { retrieve_id: "" }), "retrieve_id")
+}
+
+test "a batch item needs a usable custom ID" {
+    for text in ["\"\"", "null", "true", "[]", "{}"] {
+        let item: BatchItem = BatchItem { url: EXAMPLE_URL, custom_id: .Some(std.json.Value.parse(text)?) }
+        assert_refused(.CreateBatch(BatchRequest { items: [item] }), "items.custom_id")
+    }
+    for text in [" 1", "1 ", "abc"] {
+        let id: std.json.Value = .Number { value: std.json.Number { text: text.clone() } }
+        assert_refused(.CreateBatch(BatchRequest { items: [BatchItem { url: EXAMPLE_URL, custom_id: .Some(id) }] }), "items.custom_id")
+    }
+}
+
+test "numbers must stay within the contract" {
+    let over: Option<u64> = .Some(MAX_SAFE_INTEGER + 1)
+    assert_refused(.CreateScrape(ScrapeRequest { wait_before_scraping: over, ..scrape_request() }), "wait_before_scraping")
+    for n in [Option<u64>.Some(0), over] {
+        assert_refused(.CreateCrawl(CrawlRequest { start_url: EXAMPLE_URL, max_pages: n }), "max_pages")
+        assert_refused(.CreateCrawl(CrawlRequest { start_url: EXAMPLE_URL, max_depth: n }), "max_depth")
+        assert_refused(.CreateCrawl(CrawlRequest { start_url: EXAMPLE_URL, top_n: n }), "top_n")
+        assert_refused(.CreateCrawl(CrawlRequest { start_url: EXAMPLE_URL, timeout: n }), "timeout")
+        assert_refused(.CreateMap(MapRequest { url: EXAMPLE_URL, top_n: n }), "top_n")
+    }
+}

@@ -1,0 +1,97 @@
+namespace olostep
+
+priv const TEST_STATUS: u16 = 200
+
+/// Serves `body` with status 200 to `op` and names the outcome.
+priv fn decode_label(op: Op, body: str) -> str needs { std.test.Asserts } {
+    provide { http.Client.Stub(stub_any(TEST_STATUS, body)) } {
+        let label: str = outcome_label(outcome(op))
+        assert http.ClientStubCtrl.open_body_count() == 0
+        label
+    }
+}
+
+test "a 2xx body that is not a JSON object becomes DecodeError" {
+    let op: Op = .CreateScrape(scrape_request())
+    assert decode_label(op, "{\"id\":") == "decode invalid JSON at byte 6"
+    assert decode_label(op, "") == "decode invalid JSON at byte 0"
+    assert decode_label(op, "<html>").starts_with("decode invalid JSON")
+    for body in ["[]", "null", "\"text\"", "1"] {
+        assert decode_label(op, body) == "decode response is not a JSON object"
+    }
+}
+
+test "every required scrape field must be present and have its type" {
+    let complete: std.json.Value = std.json.Value.parse(scrape_json())?
+    let .Object { keys, values } = complete else {
+        std.test.fail_msg("expected an object")
+        return
+    }
+    for skipped in 0..keys.len() {
+        let missing: std.json.ObjectBuilder = std.json.object()
+        let mistyped: std.json.ObjectBuilder = std.json.object()
+        for i in 0..keys.len() {
+            if i != skipped { missing.push(keys.get(i), values.get(i)) }
+            mistyped.push(keys.get(i), if i == skipped { .Bool(true) } else { values.get(i).clone() })
+        }
+        let name: str = keys.get(skipped).clone()
+        let expected: str = if name == FIELD_METADATA { "done" } else { "decode missing field $name" }
+        std.test.assert_eq_str(name, decode_label(.GetScrape("s1"), missing.finish().encode()), expected)
+        std.test.assert_eq_str(name, decode_label(.GetScrape("s1"), mistyped.finish().encode()), "decode field $name has the wrong type")
+    }
+}
+
+test "absent metadata reads as an empty object" {
+    provide { http.Client.Stub(stub_any(200, r#"{"id":"m1","urls_count":0,"urls":[]}"#)) } {
+        let client: Client = Client.new(TEST_KEY)?
+        defer client.close()
+        let got: SiteMap = client.get_map("m1")?
+        assert got.metadata.encode() == "{}" && got.cursor is .None
+    }
+}
+
+test "the result of an answer or a search is optional and untyped" {
+    let cases: Vec<(str, str)> = [
+        ("", "null"), (",\"result\":null", "null"), (",\"result\":\"text\"", "\"text\""), (",\"result\":{\"a\":[1]}", "{\"a\":[1]}")
+    ]
+    for (field, want) in cases {
+        let body: str = "{\"id\":\"x1\",\"object\":\"answer\",\"created\":1,\"task\":\"t\",\"query\":\"q\",\"metadata\":{}$field}"
+        provide { http.Client.Stub(stub_any(TEST_STATUS, body)) } {
+            let client: Client = Client.new(TEST_KEY)?
+            defer client.close()
+            assert client.get_answer("x1")?.result.encode() == want
+            assert client.get_search("x1")?.result.encode() == want
+        }
+    }
+}
+
+test "list fields check their items" {
+    assert decode_label(.CreateMap(MapRequest { url: EXAMPLE_URL }), r#"{"id":"m1","urls_count":1,"urls":[1]}"#) == "decode field urls has the wrong type"
+    assert decode_label(.CreateMap(MapRequest { url: EXAMPLE_URL }), r#"{"id":"m1","urls_count":1,"urls":{}}"#) == "decode field urls has the wrong type"
+}
+
+test "retrieved content is optional but typed" {
+    let op: Op = .Retrieve(RetrieveParams { retrieve_id: "r1" })
+    assert decode_label(op, "{}") == "done"
+    assert decode_label(op, r#"{"html_content":null}"#) == "done"
+    assert decode_label(op, r#"{"html_content":5}"#) == "decode field html_content has the wrong type"
+}
+
+test "whole numbers are read exactly and accept a float form within the safe range" {
+    let cases: Vec<(str, Option<i64>)> = [
+        ("2", .Some(2)), ("2.0", .Some(2)), ("2e0", .Some(2)), ("-3.0", .Some(-3)), ("0", .Some(0)), ("-0", .Some(0))
+        ("9007199254740991", .Some(9_007_199_254_740_991)), ("-9007199254740991.0", .Some(-9_007_199_254_740_991))
+        ("9007199254740992", .None), ("-9007199254740992", .None), ("2.5", .None), ("1e30", .None)
+        ("\"2\"", .None), ("null", .None), ("true", .None)
+        ("20e-1", .Some(2)), ("2E+0", .Some(2)), ("0.0", .Some(0)), ("0e999999999999999999999", .Some(0))
+        ("0.2e1", .Some(2)), ("-1200e-2", .Some(-12)), ("900719925474099.1e1", .Some(9_007_199_254_740_991))
+        ("9e15", .Some(9_000_000_000_000_000)), ("1e16", .None), ("900719925474099.2e1", .None)
+        ("2.0000000000000001", .None), ("9007199254740990.5", .None), ("1e-400", .None), ("1e-1", .None)
+        ("9223372036854775808", .None), ("1e999999999999999999999", .None), ("1e-999999999999999999999", .None)
+    ]
+    for (text, want) in cases {
+        std.test.assert_eq(text, whole_i64(std.json.Value.parse(text)?), want)
+    }
+    assert whole_u64(std.json.Value.parse("-1")?) is .None
+    assert whole_u64(std.json.Value.parse("7.0")?) == .Some(7)
+}

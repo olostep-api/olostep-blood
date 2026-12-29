@@ -1,0 +1,130 @@
+/// Wait tests over `std.sys.Clock.Test`, whose `sleep` moves the clock at once.
+namespace olostep
+
+priv const NANOS_PER_SECOND: u64 = 1_000_000_000
+
+/// Serves a job that stays in progress until the clock reads `after_ns` and then reports `last`.
+priv layer JobServer(last: str, after_ns: u64): http.Client needs { http.Client, std.sys.Clock } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let status: str = if std.sys.Clock.now() >= after_ns { last.clone() } else { STATUS_IN_PROGRESS }
+        http.Client.open(http.ClientRequest.new(req.method, "${req.url}?as=$status"))?
+    }
+    ..
+}
+
+priv fn batch_json(status: str) -> str {
+    "{\"id\":\"b1\",\"object\":\"batch\",\"status\":\"$status\",\"created\":1,\"total_urls\":1,\"completed_urls\":0,\"metadata\":{},\"error\":\"private\"}"
+}
+
+priv fn crawl_json(status: str) -> str {
+    "{\"id\":\"c1\",\"object\":\"crawl\",\"status\":\"$status\",\"created\":1,\"start_url\":\"https://example.com\",\"metadata\":{}}"
+}
+
+priv fn job_stub() -> http.ClientStubConfig {
+    let config: http.ClientStubConfig = http.ClientStubConfig.empty()
+    for status in ["in_progress", "completed", "failed"] {
+        config = config
+            .with_route(http.StubRoute.text(.Get, .Target("/v1/batches/b1?as=$status"), 200, batch_json(status)))
+            .with_route(http.StubRoute.text(.Get, .Target("/v1/crawls/c1?as=$status"), 200, crawl_json(status)))
+    }
+    config
+}
+
+@derive(Copy)
+priv enum Job { Batch, Crawl }
+
+/// Waits for `job` and describes how the wait ended.
+priv fn wait_label(job: Job, wait: WaitOptions = WaitOptions {}) -> str
+    needs { http.Client, std.sys.Clock }
+    fails { ApiError, DecodeError, TransportError, TimeoutError }
+{
+    try {
+        let client: Client = Client.new(TEST_KEY)?
+        defer client.close()
+        match job {
+            .Batch => client.wait_for_batch("b1", wait)?.status
+            .Crawl => client.wait_for_crawl("c1", wait)?.status
+        }
+    } catch {
+        WaitTimeoutError { id, waited_ms, last_status } => "timeout $id $waited_ms $last_status"
+        JobStateError { id, status, raw } => "state $id $status ${raw.get_view("id") is .Some(_)}"
+        ValidationError { field, .. } => "validation $field"
+        _ => ?
+    }
+}
+
+test "a wait polls with GET until the job completes" {
+    for job in [Job.Batch, Job.Crawl] {
+        provide { http.Client.Stub(job_stub()), JobServer(STATUS_COMPLETED, 10 * NANOS_PER_SECOND), std.sys.Clock.Test } {
+            assert wait_label(job)? == "completed"
+            assert std.sys.Clock.Test.reading() == 10 * NANOS_PER_SECOND
+            let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert sent.len() == 3
+            for req in sent { assert req.method == .Get }
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}
+
+test "a completed job returns without a sleep" {
+    provide { http.Client.Stub(job_stub()), JobServer(STATUS_COMPLETED, 0), std.sys.Clock.Test } {
+        assert wait_label(.Batch)? == "completed"
+        assert std.sys.Clock.Test.reading() == 0
+    }
+}
+
+test "a wait stops when the job fails" {
+    provide { http.Client.Stub(job_stub()), JobServer(STATUS_FAILED, 5 * NANOS_PER_SECOND), std.sys.Clock.Test } {
+        assert wait_label(.Batch)? == "state b1 failed true"
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+    provide { http.Client.Stub(job_stub()), JobServer(STATUS_FAILED, 0), std.sys.Clock.Test } {
+        assert wait_label(.Crawl)? == "state c1 failed true"
+    }
+}
+
+test "a wait shortens its last sleep to the budget and reads the status once more" {
+    let wait: WaitOptions = WaitOptions { max_wait_ms: 10_000, poll_interval_ms: 4_000 }
+    for job in [Job.Batch, Job.Crawl] {
+        provide { http.Client.Stub(job_stub()), JobServer(STATUS_COMPLETED, std.u64.MAX), std.sys.Clock.Test } {
+            assert wait_label(job, wait)?.ends_with("1 10000 in_progress")
+            assert http.ClientStubCtrl.request_count() == 4
+            assert std.sys.Clock.Test.reading() == 10 * NANOS_PER_SECOND
+        }
+    }
+}
+
+test "a poll interval as long as the budget still gives the job the whole budget" {
+    let wait: WaitOptions = WaitOptions { max_wait_ms: 5_000, poll_interval_ms: 5_000 }
+    // Every clock reading takes 1 ms, as a real status request takes time.
+    provide { http.Client.Stub(job_stub()), JobServer(STATUS_COMPLETED, 4 * NANOS_PER_SECOND), std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.millis(1))
+        assert wait_label(.Batch, wait)? == "completed"
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+    provide { http.Client.Stub(job_stub()), JobServer(STATUS_COMPLETED, std.u64.MAX), std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.millis(1))
+        assert wait_label(.Crawl, wait)? == "timeout c1 5002 in_progress"
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "a sleep may end exactly at the budget, and slow requests count" {
+    provide { http.Client.Stub(job_stub()), JobServer(STATUS_COMPLETED, std.u64.MAX), std.sys.Clock.Test } {
+        assert wait_label(.Batch, WaitOptions { max_wait_ms: 8_000, poll_interval_ms: 4_000 })? == "timeout b1 8000 in_progress"
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+    provide { http.Client.Stub(job_stub()), JobServer(STATUS_COMPLETED, std.u64.MAX), std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.millis(3_000))
+        assert wait_label(.Batch, WaitOptions { max_wait_ms: 8_000, poll_interval_ms: 1_000 })? == "timeout b1 13000 in_progress"
+    }
+}
+
+test "wait limits must be positive" {
+    provide { http.Client.Stub(job_stub()), std.sys.Clock.Test } {
+        assert wait_label(.Batch, WaitOptions { max_wait_ms: 0 })? == "validation max_wait_ms"
+        assert wait_label(.Crawl, WaitOptions { poll_interval_ms: 0 })? == "validation poll_interval_ms"
+        assert wait_label(.Crawl, WaitOptions { max_wait_ms: std.u64.MAX })? == "validation max_wait_ms"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

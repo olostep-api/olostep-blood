@@ -1,0 +1,274 @@
+/// The failure types that every operation names in its `fails` row.
+///
+/// Printing an error shows safe facts only: the status, the code, the field name, the phase or the
+/// reason. It never shows a response body, a header, a URL or the API key. Read `raw` on purpose
+/// when you need the full answer of the server.
+namespace olostep
+
+priv const HEADER_REQUEST_ID: str = "x-request-id"
+priv const HEADER_RETRY_AFTER: str = "Retry-After"
+priv const MAX_SHOWN_LABEL_BYTES: u64 = 64
+
+priv const FIELD_CODE: str = "code"
+priv const FIELD_TYPE: str = "type"
+priv const FIELD_TITLE: str = "title"
+priv const FIELD_DETAIL: str = "detail"
+priv const FIELD_MESSAGE: str = "message"
+priv const FIELD_ERROR: str = "error"
+priv const FIELD_ERRORS: str = "errors"
+priv const FIELD_FIELD: str = "field"
+priv const FIELD_RETRY_AFTER: str = "retry_after"
+
+/// One entry of [[ApiError]]`.errors`: the request field that the API refused, and why.
+pub struct FieldError {
+    pub field: str
+    pub message: str
+}
+
+/// The API answered with a status outside 200 to 299. Text fields that the body does not carry
+/// stay empty.
+pub struct ApiError {
+    pub status: u16
+    pub id: str = ""
+    pub code: str = ""
+    /// The JSON field `type`.
+    pub error_type: str = ""
+    pub title: str = ""
+    pub detail: str = ""
+    /// The message of an older error body, which has no `code` and no `title`.
+    pub message: str = ""
+    /// The `x-request-id` response header.
+    pub request_id: str = ""
+    /// Seconds to wait, from the body or from a numeric `Retry-After` header.
+    pub retry_after: Option<f64> = .None
+    pub errors: Vec<FieldError> = []
+    /// The whole body as JSON. A body that is not JSON becomes a JSON string, so an empty body
+    /// becomes `""`. A body that is not UTF-8 becomes `null`.
+    pub raw: std.json.Value = .Null
+}
+
+/// A 2xx body that does not match the contract. `detail` names the field and never its value. The
+/// server may have run the operation.
+pub struct DecodeError {
+    pub status: u16
+    pub detail: str
+}
+
+/// The exchange ended without a complete response. `retryable` is true only when no request byte
+/// left the client. When it is false, a `POST` may still have reached the API.
+pub struct TransportError {
+    pub detail: str
+    pub retryable: bool
+}
+
+/// A value that the SDK refuses before it sends anything.
+pub struct ValidationError {
+    pub field: str
+    pub detail: str
+}
+
+/// Refuses an empty text.
+priv fn check_not_empty(field: str, value: str) fails { ValidationError } {
+    if value.is_empty() { fail ValidationError { field: field.clone(), detail: "must not be empty" } }
+}
+
+/// Refuses a number outside `min` to `max`, both included. `.None` passes.
+priv fn check_range(field: str, value: Option<u64>, min: u64, max: u64) fails { ValidationError } {
+    let .Some(n) = value else { return }
+    if n < min || n > max {
+        fail ValidationError { field: field.clone(), detail: "must be from $min to $max" }
+    }
+}
+
+/// One phase of the HTTP exchange ran out of time. A `POST` may still have reached the API.
+@derive(Copy)
+pub struct TimeoutError {
+    pub phase: http.TimeoutPhase
+}
+
+/// A page walk stopped before the last page. `reason` is one of the `PAGINATION_*` constants, and
+/// `next_cursor` is the text of the cursor that the last page returned.
+pub struct PaginationError {
+    pub reason: str
+    pub next_cursor: str
+}
+
+/// The local wait budget ran out. The job may still run on the server.
+pub struct WaitTimeoutError {
+    pub id: str
+    pub waited_ms: u64
+    pub last_status: str
+}
+
+/// A job reported a status that is neither `in_progress` nor `completed`.
+pub struct JobStateError {
+    pub id: str
+    pub status: str
+    /// The status response that stopped the wait.
+    pub raw: std.json.Value
+}
+
+/// Accepts short, single-line ASCII identifier labels for error formatting.
+priv fn is_safe_label(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_SHOWN_LABEL_BYTES { return false }
+    let bytes: [u8] = text
+    for b in bytes {
+        let ok: bool = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_' || b == '-' || b == '.' || b == '[' || b == ']'
+        if !ok { return false }
+    }
+    true
+}
+
+impl std.Show for FieldError {
+    fn show(x: Self, mut s: str) {
+        if is_safe_label(x.field) {
+            s.push("invalid field ${x.field}")
+        } else {
+            s.push("invalid field")
+        }
+    }
+}
+
+impl std.Show for ApiError {
+    fn show(x: Self, mut s: str) {
+        s.push("Olostep API error: HTTP ${x.status}")
+        if is_safe_label(x.code) { s.push(", code ${x.code}") }
+        if is_safe_label(x.error_type) { s.push(", type ${x.error_type}") }
+    }
+}
+
+impl std.Show for DecodeError {
+    fn show(x: Self, mut s: str) {
+        s.push("cannot decode the HTTP ${x.status} response: ${x.detail}")
+    }
+}
+
+impl std.Show for TransportError {
+    fn show(x: Self, mut s: str) {
+        s.push("transport error: ${x.detail}")
+    }
+}
+
+impl std.Show for ValidationError {
+    fn show(x: Self, mut s: str) {
+        s.push("invalid ${x.field}: ${x.detail}")
+    }
+}
+
+impl std.Show for TimeoutError {
+    fn show(x: Self, mut s: str) {
+        s.push("request timed out: ${x.phase}")
+    }
+}
+
+impl std.Show for PaginationError {
+    fn show(x: Self, mut s: str) {
+        s.push("pagination stopped: ${x.reason}")
+    }
+}
+
+impl std.Show for WaitTimeoutError {
+    fn show(x: Self, mut s: str) {
+        s.push("wait budget ran out after ${x.waited_ms} ms")
+        if is_safe_label(x.last_status) { s.push(" with status ${x.last_status}") }
+    }
+}
+
+impl std.Show for JobStateError {
+    fn show(x: Self, mut s: str) {
+        if is_safe_label(x.status) {
+            s.push("job stopped with status ${x.status}")
+        } else {
+            s.push("job stopped with unexpected status")
+        }
+    }
+}
+
+/// Reads a string field, or `""` when it is absent or not a string.
+priv fn text_or_empty(value: std.json.Value, name: str) -> str {
+    match value.get_view(name) {
+        .Some(field) => field.as_str() ?? ""
+        .None => ""
+    }
+}
+
+/// Finds the message of an older body: `message`, then a string `error`, then `error.message`.
+priv fn legacy_message(raw: std.json.Value) -> str {
+    let message: str = text_or_empty(raw, FIELD_MESSAGE)
+    if !message.is_empty() { return message }
+    match raw.get_view(FIELD_ERROR) {
+        .Some(error) => error.as_str() ?? text_or_empty(error, FIELD_MESSAGE)
+        .None => ""
+    }
+}
+
+priv fn field_errors(raw: std.json.Value) -> Vec<FieldError> {
+    let out: Vec<FieldError> = []
+    if raw.get_view(FIELD_ERRORS) is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(entry) {
+                out.push(FieldError {
+                    field: text_or_empty(entry, FIELD_FIELD)
+                    message: text_or_empty(entry, FIELD_MESSAGE)
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Keeps a delay only when it is finite and not negative.
+priv fn usable_delay(seconds: Option<f64>) -> Option<f64> {
+    match seconds {
+        .Some(n) => if std.f64.is_finite(n) && n >= 0.0 { .Some(n) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn header_delay(headers: http.ClientHeaders) -> Option<f64> {
+    let text: str = headers.get(HEADER_RETRY_AFTER) ?? ""
+    let seconds: Option<f64> = try {
+        .Some(std.num.parse_f64(text.trim())?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    usable_delay(seconds)
+}
+
+/// Builds the error for a non-2xx reply. A body that is not JSON never hides the status.
+priv fn api_error(status: u16, headers: http.ClientHeaders, body: [u8]) -> ApiError {
+    let raw: std.json.Value = try {
+        std.json.Value.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => text_value(body)
+    }
+    let body_delay: Option<f64> = match raw.get_view(FIELD_RETRY_AFTER) {
+        .Some(field) => usable_delay(field.as_f64())
+        .None => .None
+    }
+    ApiError {
+        status
+        id: text_or_empty(raw, FIELD_ID)
+        code: text_or_empty(raw, FIELD_CODE)
+        error_type: text_or_empty(raw, FIELD_TYPE)
+        title: text_or_empty(raw, FIELD_TITLE)
+        detail: text_or_empty(raw, FIELD_DETAIL)
+        message: legacy_message(raw)
+        request_id: headers.get(HEADER_REQUEST_ID) ?? ""
+        retry_after: if body_delay is .Some(_) { body_delay } else { header_delay(headers) }
+        errors: field_errors(raw)
+        raw
+    }
+}
+
+/// Keeps a body that is not JSON as a JSON string, or as `null` when it is not UTF-8.
+priv fn text_value(body: [u8]) -> std.json.Value {
+    try {
+        std.json.Value.Str { value: std.text.from_utf8_slice(body)? }
+    } catch {
+        std.Malformed { .. } => .Null
+    }
+}

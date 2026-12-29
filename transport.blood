@@ -1,0 +1,205 @@
+/// The one send path. Every operation builds a [[Call]] and gets back a response with a 2xx status.
+///
+/// The SDK calls `http.Client.execute` exactly once per operation. It follows no redirect and
+/// retries nothing. The layers that the caller provides decide about both.
+namespace olostep
+
+/// The largest response body that the SDK reads: 32 MiB.
+pub const MAX_RESPONSE_BYTES: u64 = 33_554_432
+
+/// The default time limit of one call, in milliseconds.
+pub const DEFAULT_TOTAL_TIMEOUT_MS: u64 = 90_000
+
+/// The version of this SDK, as sent in `User-Agent`.
+pub const SDK_VERSION: str = "0.1.0"
+
+priv const USER_AGENT_PRODUCT: str = "olostep-blood"
+
+priv const HEADER_ACCEPT: str = "Accept"
+priv const HEADER_USER_AGENT: str = "User-Agent"
+priv const HEADER_IDEMPOTENCY_KEY: str = "Idempotency-Key"
+priv const HEADER_IDEMPOTENT_REPLAYED: str = "Idempotent-Replayed"
+priv const HEADER_TRUE: str = "true"
+priv const MEDIA_TYPE_JSON: str = "application/json"
+
+priv const INPUT_IDEMPOTENCY_KEY: str = "idempotency_key"
+priv const INPUT_HEADERS: str = "headers"
+
+/// One request before the SDK adds the base URL and the headers.
+priv struct Call {
+    priv method: http.Method
+    /// The path with its encoded query.
+    priv target: str
+    priv body: Option<str> = .None
+    /// Whether the operation accepts `Idempotency-Key`.
+    priv takes_key: bool = false
+}
+
+/// A 2xx response of a typed operation. `raw` is always a JSON object.
+priv struct Reply {
+    priv status: u16
+    priv raw: std.json.Value
+    priv idempotent_replayed: bool
+}
+
+/// Sends a `GET` without a body.
+priv fn get_reply(c: Client, target: str, options: CallOptions) -> Reply
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    send_typed(c, Call { method: .Get, target: target.clone() }, options)?
+}
+
+/// Sends a `POST` with a JSON body to an operation that accepts `Idempotency-Key`.
+priv fn post_reply(c: Client, target: str, move body: str, options: CallOptions) -> Reply
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    send_typed(c, Call { method: .Post, target: target.clone(), body: .Some(body), takes_key: true }, options)?
+}
+
+priv fn send_typed(c: Client, call: Call, options: CallOptions) -> Reply
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    let resp: http.ClientResponse = send(c, call, options)?
+    let raw: std.json.Value = parse_body(resp)?
+    if !raw.is_object() {
+        fail DecodeError { status: resp.status, detail: "response is not a JSON object" }
+    }
+    Reply { status: resp.status, raw, idempotent_replayed: was_replayed(resp) }
+}
+
+priv fn was_replayed(resp: http.ClientResponse) -> bool {
+    (resp.header(HEADER_IDEMPOTENT_REPLAYED) ?? "") == HEADER_TRUE
+}
+
+priv fn parse_body(resp: http.ClientResponse) -> std.json.Value fails { DecodeError } {
+    try {
+        std.json.Value.parse_bytes(resp.bytes())?
+    } catch {
+        std.json.Bad { at, .. } => fail DecodeError { status: resp.status, detail: "invalid JSON at byte $at" }
+    }
+}
+
+/// Sends one request and returns the response when its status is 2xx.
+priv fn send(c: Client, call: Call, options: CallOptions) -> http.ClientResponse
+    needs { http.Client }
+    fails { ApiError, TransportError, ValidationError, TimeoutError }
+{
+    let req: http.ClientRequest = build_request(c, call, options)?
+    // `execute` borrows the request, which holds a copy of the bearer header. `http` exports this
+    // wipe for generated clients; no other public call clears the header values.
+    defer http.internal.zeroize_client_request(mut req)
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        http.ClientError.Request { kind: http.RequestError.Timeout { phase }, .. } => fail TimeoutError { phase }
+        http.ClientError.Request { kind, .. } => fail request_failure(kind)
+        http.ClientError.Response { status, headers, body, kind, .. } => match kind {
+            // A layer that the caller stacks can turn a status into a failure.
+            .Status => fail api_error(status, headers, body)
+            .BodyTooLarge { max, .. } => fail TransportError { detail: "response body exceeds $max bytes", retryable: false }
+            _ => fail TransportError { detail: "response is malformed", retryable: false }
+        }
+    }
+    if !resp.is_ok() { fail api_error(resp.status, resp.headers, resp.bytes()) }
+    resp
+}
+
+/// Describes a transport failure with fixed text, because the original text can quote the URL.
+priv fn request_failure(kind: http.RequestError) -> TransportError {
+    let detail: str = match kind {
+        .InvalidUrl { .. } => "request URL is invalid"
+        .InvalidHeader { .. } => "request header is invalid"
+        .Insecure => "transport refuses plain http"
+        .PrivateAddress { .. } => "transport refuses a private address"
+        .Downgrade { .. } => "redirect downgrades https to http"
+        .BadRedirect { .. } => "redirect is invalid"
+        .TooManyRedirects { .. } => "too many redirects"
+        .Connect { .. } => "connection failed"
+        .Dns { .. } => "DNS lookup failed"
+        .Tls { .. } => "TLS failed"
+        .Cancelled => "request was cancelled"
+        .BodyRead { .. } => "response body ended early"
+        // Keeps the build working when `http` adds a variant.
+        _ => "HTTP exchange failed"
+    }
+    TransportError { detail, retryable: kind is .Connect { .. } | .Dns { .. } }
+}
+
+priv fn build_request(c: Client, call: Call, options: CallOptions) -> http.ClientRequest fails { ValidationError } {
+    check_idempotency_key(call, options)?
+    let token: str = try {
+        std.text.from_utf8_slice(c.key.expose_bytes())?
+    } catch {
+        std.Malformed { .. } => fail ValidationError { field: INPUT_API_KEY, detail: "must be UTF-8" }
+    }
+    defer std.text.zeroize(mut token)
+    let timeout: http.ClientTimeout = options.timeout ?? http.ClientTimeout { total_ms: DEFAULT_TOTAL_TIMEOUT_MS }
+    let req: http.ClientRequest = http.ClientRequest.new(call.method, "${c.base_url}${call.target}")
+        .with_timeout(timeout)
+        .with_max_response_bytes(MAX_RESPONSE_BYTES)
+    if call.body is .Some(body) { req = req.with_json_body(body) }
+    try {
+        req = req.with_header(HEADER_ACCEPT, MEDIA_TYPE_JSON)?.with_header(HEADER_USER_AGENT, "$USER_AGENT_PRODUCT/$SDK_VERSION")?
+        if options.idempotency_key is .Some(key) { req = req.with_header(HEADER_IDEMPOTENCY_KEY, key)? }
+        // The bearer header goes last, so no later header moves the key in memory.
+        req.with_bearer(token)?
+    } catch {
+        http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => fail ValidationError { field: INPUT_HEADERS, detail: "hold an invalid value" }
+    }
+}
+
+/// Refuses a key that the operation would ignore, a blank key and a key that no header can hold.
+priv fn check_idempotency_key(call: Call, options: CallOptions) fails { ValidationError } {
+    let .Some(key) = options.idempotency_key else { return }
+    if !call.takes_key {
+        fail ValidationError { field: INPUT_IDEMPOTENCY_KEY, detail: "is not supported by this operation" }
+    }
+    if key.trim().is_empty() {
+        fail ValidationError { field: INPUT_IDEMPOTENCY_KEY, detail: "must not be blank" }
+    }
+    if !http.is_valid_header(HEADER_IDEMPOTENCY_KEY, key) {
+        fail ValidationError { field: INPUT_IDEMPOTENCY_KEY, detail: "must be a valid header value" }
+    }
+}
+
+/// A request to any endpoint, also one that this SDK has no typed operation for.
+pub struct RawRequest {
+    pub method: http.Method
+    /// An absolute path on the client's base URL, such as `/v1/scrapes`, without a query.
+    pub path: str
+    /// Query names and values. The SDK percent-encodes both and keeps repeated names.
+    pub query: Vec<(str, str)> = []
+    pub body: Option<std.json.Value> = .None
+}
+
+/// A 2xx response of [[Client.raw_request]].
+pub struct RawResponse {
+    pub status: u16
+    pub headers: http.ClientHeaders
+    /// The JSON body, or `null` when the body is empty.
+    pub raw: std.json.Value
+    pub idempotent_replayed: bool
+}
+
+/// Sends a request with the same key, limits and error mapping as the typed operations. The SDK
+/// forwards an idempotency key without checking whether the endpoint supports it.
+pub fn Client.raw_request(c: Client, request: RawRequest, options: CallOptions = CallOptions {}) -> RawResponse
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    check_raw_path(request.path)?
+    let body: Option<str> = match request.body {
+        .Some(value) => .Some(value.encode())
+        .None => .None
+    }
+    let call: Call = Call { method: request.method, target: with_query(request.path, request.query), body, takes_key: true }
+    let resp: http.ClientResponse = send(c, call, options)?
+    let raw: std.json.Value = if resp.bytes().is_empty() { .Null } else { parse_body(resp)? }
+    RawResponse { status: resp.status, idempotent_replayed: was_replayed(resp), headers: resp.headers.clone(), raw }
+}

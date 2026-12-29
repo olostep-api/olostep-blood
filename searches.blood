@@ -1,0 +1,196 @@
+/// Searches: find web pages, people or companies.
+namespace olostep
+
+priv const MIN_SEARCH_LIMIT: u64 = 1
+priv const MAX_SEARCH_LIMIT: u64 = 25
+
+priv const FIELD_QUERY: str = "query"
+
+priv const INPUT_QUERY: str = "query"
+priv const INPUT_ZERO_DATA_RETENTION: str = "zero_data_retention"
+priv const INPUT_NAME: str = "category.parameters.name"
+priv const INPUT_JOB_TITLE: str = "category.parameters.job_title"
+priv const INPUT_LOCATION: str = "category.parameters.location"
+priv const INPUT_YEARS_OF_EXPERIENCE: str = "category.parameters.years_of_experience"
+priv const INPUT_CURRENT_EMPLOYER: str = "category.parameters.current_employer"
+priv const INPUT_SIZE: str = "category.parameters.size"
+priv const INPUT_REVENUE_USD: str = "category.parameters.revenue_usd"
+
+/// Filters of a people search. A text that you set must not be empty.
+@derive(std.Json)
+pub struct PeopleParameters {
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub job_title: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub location: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub years_of_experience: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub current_employer: Option<str> = .None
+}
+
+/// Filters of a company search. A text that you set must not be empty.
+@derive(std.Json)
+pub struct CompanyParameters {
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub location: Option<str> = .None
+    /// The number of employees. At least 1.
+    @std.Json(omit_empty: true)
+    pub size: Option<u64> = .None
+    /// The yearly revenue in US dollars.
+    @std.Json(omit_empty: true)
+    pub revenue_usd: Option<u64> = .None
+}
+
+/// What a search looks for. The SDK sends `{"type":"people","parameters":{...}}`.
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum SearchCategory {
+    /// Web pages. Needs a `query`.
+    Any
+    /// People. Needs a `query` or at least one filter.
+    People { parameters: PeopleParameters }
+    /// Companies. Needs a `query` or at least one filter.
+    Companies { parameters: CompanyParameters }
+}
+
+/// The body of `POST /v1/searches`. The SDK leaves out every field that you do not set.
+@derive(std.Json)
+pub struct SearchRequest {
+    /// The search in natural language.
+    @std.Json(omit_empty: true)
+    pub query: Option<str> = .None
+    /// `.None` searches web pages.
+    @std.Json(omit_empty: true)
+    pub category: Option<SearchCategory> = .None
+    /// The number of results, from 1 to 25.
+    @std.Json(omit_empty: true)
+    pub limit: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub include_domains: Vec<str> = []
+    @std.Json(omit_empty: true)
+    pub exclude_domains: Vec<str> = []
+    /// Also scrapes each result, for example `{"formats":["markdown"]}`.
+    @std.Json(omit_empty: true)
+    pub scrape_options: Option<std.json.Value> = .None
+    /// Asks the API not to store the search. The SDK refuses `true` together with metadata,
+    /// `scrape_options` or an idempotency key.
+    @std.Json(omit_empty: true)
+    pub zero_data_retention: Option<bool> = .None
+    /// Build it with [[Metadata]]: `metadata: .Some(m.to_json())`.
+    @std.Json(omit_empty: true)
+    pub metadata: Option<std.json.Value> = .None
+}
+
+/// A search. `raw` keeps every field that the API sent.
+pub struct Search {
+    pub id: str
+    /// Unix time in seconds.
+    pub created: f64
+    pub query: str
+    pub metadata: std.json.Value
+    /// The payload as the API sent it, or `null` when the API sent none.
+    pub result: std.json.Value
+    pub raw: std.json.Value
+    pub idempotent_replayed: bool
+}
+
+/// Runs a search: `POST /v1/searches`.
+pub fn Client.create_search(c: Client, body: SearchRequest, options: CallOptions = CallOptions {}) -> Search
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    check_search(body, options)?
+    search_of(post_reply(c, PATH_SEARCHES, std.json.encode(body), options)?)?
+}
+
+/// Reads a search: `GET /v1/searches/{searchId}`.
+pub fn Client.get_search(c: Client, id: str, options: CallOptions = CallOptions {}) -> Search
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    search_of(get_reply(c, resource_path(PATH_SEARCHES, id)?, options)?)?
+}
+
+/// Merges or clears the metadata of a search: `POST /v1/searches/{searchId}`.
+pub fn Client.update_search_metadata(c: Client, id: str, patch: MetadataPatch, options: CallOptions = CallOptions {}) -> Search
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    search_of(update_metadata(c, PATH_SEARCHES, id, patch, options)?)?
+}
+
+priv fn check_search(body: SearchRequest, options: CallOptions) fails { ValidationError } {
+    let has_filter: bool = match body.category {
+        .Some(category) => check_category(category)?
+        .None => false
+    }
+    if (body.query ?? "").is_empty() && !has_filter {
+        fail ValidationError { field: INPUT_QUERY, detail: "is required unless a people or companies search has a parameter" }
+    }
+    check_range(QUERY_LIMIT, body.limit, MIN_SEARCH_LIMIT, MAX_SEARCH_LIMIT)?
+    check_new_metadata(body.metadata)?
+    if body.zero_data_retention ?? false { check_zero_data_retention(body, options)? }
+}
+
+/// Refuses what the API would have to store.
+priv fn check_zero_data_retention(body: SearchRequest, options: CallOptions) fails { ValidationError } {
+    let has_metadata: bool = match body.metadata {
+        .Some(metadata) => metadata.len() > 0
+        .None => false
+    }
+    let scrapes: bool = match body.scrape_options {
+        .Some(scrape_options) => !scrape_options.is_null()
+        .None => false
+    }
+    if has_metadata || scrapes || options.idempotency_key.is_some() {
+        fail ValidationError {
+            field: INPUT_ZERO_DATA_RETENTION
+            detail: "must not be combined with metadata, scrape_options or an idempotency key"
+        }
+    }
+}
+
+/// Checks the filters and tells whether the category carries at least one.
+priv fn check_category(category: SearchCategory) -> bool fails { ValidationError } {
+    match category {
+        .Any => false
+        .People(p) => {
+            check_filter(INPUT_NAME, p.name)?
+            check_filter(INPUT_JOB_TITLE, p.job_title)?
+            check_filter(INPUT_LOCATION, p.location)?
+            check_range(INPUT_YEARS_OF_EXPERIENCE, p.years_of_experience, 0, MAX_SAFE_INTEGER)?
+            check_filter(INPUT_CURRENT_EMPLOYER, p.current_employer)?
+            p.name.is_some() || p.job_title.is_some() || p.location.is_some()
+                || p.years_of_experience.is_some() || p.current_employer.is_some()
+        }
+        .Companies(p) => {
+            check_filter(INPUT_NAME, p.name)?
+            check_filter(INPUT_LOCATION, p.location)?
+            check_range(INPUT_SIZE, p.size, 1, MAX_SAFE_INTEGER)?
+            check_range(INPUT_REVENUE_USD, p.revenue_usd, 0, MAX_SAFE_INTEGER)?
+            p.name.is_some() || p.location.is_some() || p.size.is_some() || p.revenue_usd.is_some()
+        }
+    }
+}
+
+priv fn check_filter(field: str, value: Option<str>) fails { ValidationError } {
+    if value is .Some(text) { check_not_empty(field, text)? }
+}
+
+priv fn search_of(move reply: Reply) -> Search fails { DecodeError } {
+    let Reply { status, raw, idempotent_replayed } = move reply
+    Search {
+        id: require_str(raw, FIELD_ID, status)?
+        created: require_f64(raw, FIELD_CREATED, status)?
+        query: require_str(raw, FIELD_QUERY, status)?
+        metadata: response_metadata(raw, status)?
+        result: optional_result(raw)
+        raw
+        idempotent_replayed
+    }
+}

@@ -1,0 +1,85 @@
+/// Maps: list the URLs of a website.
+namespace olostep
+
+priv const FIELD_URLS: str = "urls"
+priv const FIELD_URLS_COUNT: str = "urls_count"
+
+priv const INPUT_URL: str = "url"
+priv const INPUT_TOP_N: str = "top_n"
+
+/// The body of `POST /v1/maps`. The SDK leaves out every field that you do not set.
+@derive(std.Json)
+pub struct MapRequest {
+    pub url: str
+    /// Orders the URLs by how well they match this text.
+    @std.Json(omit_empty: true)
+    pub search_query: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub top_n: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub include_subdomain: Option<bool> = .None
+    /// URL patterns to keep.
+    @std.Json(omit_empty: true)
+    pub include_urls: Vec<str> = []
+    /// URL patterns to leave out.
+    @std.Json(omit_empty: true)
+    pub exclude_urls: Vec<str> = []
+    /// Continues an earlier map. Read it from [[SiteMap]]`.cursor`.
+    @std.Json(omit_empty: true)
+    pub cursor: Option<str> = .None
+    /// Build it with [[Metadata]]: `metadata: .Some(m.to_json())`.
+    @std.Json(omit_empty: true)
+    pub metadata: Option<std.json.Value> = .None
+}
+
+/// The URLs of a website. `raw` keeps every field that the API sent.
+pub struct SiteMap {
+    pub id: str
+    pub urls_count: u64
+    pub urls: Vec<str>
+    /// Continues the map in [[MapRequest]]`.cursor`. `.None` when no URL is left.
+    pub cursor: Option<str>
+    pub metadata: std.json.Value
+    pub raw: std.json.Value
+    pub idempotent_replayed: bool
+}
+
+/// Maps a website: `POST /v1/maps`.
+pub fn Client.create_map(c: Client, body: MapRequest, options: CallOptions = CallOptions {}) -> SiteMap
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    check_not_empty(INPUT_URL, body.url)?
+    check_range(INPUT_TOP_N, body.top_n, 1, MAX_SAFE_INTEGER)?
+    check_new_metadata(body.metadata)?
+    site_map_of(post_reply(c, PATH_MAPS, std.json.encode(body), options)?)?
+}
+
+/// Reads a map: `GET /v1/maps/{mapId}`.
+pub fn Client.get_map(c: Client, id: str, options: CallOptions = CallOptions {}) -> SiteMap
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    site_map_of(get_reply(c, resource_path(PATH_MAPS, id)?, options)?)?
+}
+
+/// Merges or clears the metadata of a map: `POST /v1/maps/{mapId}`.
+pub fn Client.update_map_metadata(c: Client, id: str, patch: MetadataPatch, options: CallOptions = CallOptions {}) -> SiteMap
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    site_map_of(update_metadata(c, PATH_MAPS, id, patch, options)?)?
+}
+
+priv fn site_map_of(move reply: Reply) -> SiteMap fails { DecodeError } {
+    let Reply { status, raw, idempotent_replayed } = move reply
+    SiteMap {
+        id: require_str(raw, FIELD_ID, status)?
+        urls_count: require_u64(raw, FIELD_URLS_COUNT, status)?
+        urls: require_str_list(raw, FIELD_URLS, status)?
+        cursor: optional_str(raw, FIELD_CURSOR, status)?
+        metadata: response_metadata(raw, status)?
+        raw
+        idempotent_replayed
+    }
+}

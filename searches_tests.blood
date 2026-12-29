@@ -1,0 +1,76 @@
+namespace olostep
+
+priv const INPUT_CATEGORY_PREFIX: str = "category.parameters."
+
+priv fn people(p: PeopleParameters) -> Op {
+    .CreateSearch(SearchRequest { category: .Some(.People(p.clone())) })
+}
+
+priv fn companies(p: CompanyParameters) -> Op {
+    .CreateSearch(SearchRequest { category: .Some(.Companies(p.clone())) })
+}
+
+test "a search without filters needs a query" {
+    let categories: Vec<Option<SearchCategory>> = [
+        .None, .Some(.Any), .Some(.People(PeopleParameters {})), .Some(.Companies(CompanyParameters {}))
+    ]
+    for category in categories {
+        assert_refused(.CreateSearch(SearchRequest { category: category.clone() }), "query")
+        assert_refused(.CreateSearch(SearchRequest { query: .Some(""), category: category.clone() }), "query")
+        check_search(SearchRequest { query: .Some("q"), category: category.clone() }, CallOptions {})?
+    }
+}
+
+test "one filter replaces the query, also when it is zero" {
+    let categories: Vec<SearchCategory> = [
+        .People(PeopleParameters { name: .Some("a") })
+        .People(PeopleParameters { job_title: .Some("a") })
+        .People(PeopleParameters { location: .Some("a") })
+        .People(PeopleParameters { years_of_experience: .Some(0) })
+        .People(PeopleParameters { current_employer: .Some("a") })
+        .Companies(CompanyParameters { name: .Some("a") })
+        .Companies(CompanyParameters { location: .Some("a") })
+        .Companies(CompanyParameters { size: .Some(1) })
+        .Companies(CompanyParameters { revenue_usd: .Some(0) })
+    ]
+    for category in categories {
+        check_search(SearchRequest { category: .Some(category.clone()) }, CallOptions {})?
+    }
+}
+
+test "filters must be non-empty and within their bounds" {
+    let empty: Option<str> = .Some("")
+    let over: Option<u64> = .Some(9_007_199_254_740_992)
+    assert_refused(people(PeopleParameters { name: empty.clone() }), "${INPUT_CATEGORY_PREFIX}name")
+    assert_refused(people(PeopleParameters { job_title: empty.clone() }), "${INPUT_CATEGORY_PREFIX}job_title")
+    assert_refused(people(PeopleParameters { location: empty.clone() }), "${INPUT_CATEGORY_PREFIX}location")
+    assert_refused(people(PeopleParameters { current_employer: empty.clone() }), "${INPUT_CATEGORY_PREFIX}current_employer")
+    assert_refused(people(PeopleParameters { years_of_experience: over }), "${INPUT_CATEGORY_PREFIX}years_of_experience")
+    assert_refused(companies(CompanyParameters { name: empty.clone() }), "${INPUT_CATEGORY_PREFIX}name")
+    assert_refused(companies(CompanyParameters { location: empty.clone() }), "${INPUT_CATEGORY_PREFIX}location")
+    assert_refused(companies(CompanyParameters { size: .Some(0) }), "${INPUT_CATEGORY_PREFIX}size")
+    assert_refused(companies(CompanyParameters { size: over }), "${INPUT_CATEGORY_PREFIX}size")
+    assert_refused(companies(CompanyParameters { revenue_usd: over }), "${INPUT_CATEGORY_PREFIX}revenue_usd")
+}
+
+test "the search limit goes from 1 to 25" {
+    for limit in [0u64, 26] {
+        assert_refused(.CreateSearch(SearchRequest { query: .Some("q"), limit: .Some(limit) }), "limit")
+    }
+    for limit in [1u64, 25] {
+        check_search(SearchRequest { query: .Some("q"), limit: .Some(limit) }, CallOptions {})?
+    }
+}
+
+test "zero data retention refuses what the API would store" {
+    let m: Metadata = Metadata.new()
+    m.set("a", .Flag(true))
+    let base: SearchRequest = SearchRequest { query: .Some("q"), zero_data_retention: .Some(true) }
+    let options: std.json.Value = std.json.Value.parse(r#"{"formats":["html"]}"#)?
+    assert_refused(.CreateSearch(SearchRequest { metadata: .Some(m.to_json()), ..base.clone() }), "zero_data_retention")
+    assert_refused(.CreateSearch(SearchRequest { scrape_options: .Some(options.clone()), ..base.clone() }), "zero_data_retention")
+    assert_refused(.CreateSearch(base.clone()), "zero_data_retention", with_key("k-1"))
+    check_search(base, CallOptions {})?
+    check_search(SearchRequest { metadata: .Some(Metadata.new().to_json()), scrape_options: .Some(.Null), ..base.clone() }, CallOptions {})?
+    check_search(SearchRequest { zero_data_retention: .Some(false), scrape_options: .Some(options), ..base.clone() }, with_key("k-1"))?
+}

@@ -1,0 +1,139 @@
+/// Metadata of a resource: your own key-value pairs.
+///
+/// The API stores at most 50 keys. A key has at most 40 characters and no `[` or `]`, and a text
+/// value has at most 500 characters. The SDK checks these limits before it sends anything.
+namespace olostep
+
+priv const MAX_METADATA_KEYS: u64 = 50
+priv const MAX_METADATA_KEY_CHARS: u64 = 40
+priv const MAX_METADATA_TEXT_CHARS: u64 = 500
+priv const ENCODED_NULL: str = "null"
+
+/// One metadata value.
+pub enum MetadataValue {
+    Text(str)
+    Number(std.json.Number)
+    Flag(bool)
+    /// Removes the key. Only updates accept it.
+    Null
+}
+
+/// Metadata entries in the order that you add them.
+pub struct Metadata {
+    priv keys: Vec<str> = []
+    priv values: Vec<MetadataValue> = []
+}
+
+/// What a metadata update does.
+pub enum MetadataPatch {
+    /// Sets the given keys, removes the keys that hold `Null` or `""`, and keeps all others.
+    Merge(Metadata)
+    /// Removes all metadata.
+    Clear
+}
+
+/// Creates metadata without entries.
+pub fn Metadata.new() -> Metadata { Metadata {} }
+
+/// Sets `key` to `value` and replaces an earlier value of the same key.
+pub fn Metadata.set(mut m: Metadata, key: str, move value: MetadataValue) {
+    for i in 0..m.keys.len() {
+        if m.keys[i] == key {
+            m.values[i] = value
+            return
+        }
+    }
+    m.keys.push(key.clone())
+    m.values.push(value)
+}
+
+/// Marks `key` for removal: the API deletes a key that an update sets to `""`.
+pub fn Metadata.clear_key(mut m: Metadata, key: str) {
+    m.set(key, .Text(""))
+}
+
+/// Builds the JSON object that request bodies carry.
+pub fn Metadata.to_json(m: Metadata) -> std.json.Value {
+    let out: std.json.ObjectBuilder = std.json.object()
+    for i in 0..m.keys.len() {
+        let value: std.json.Value = match m.values[i] {
+            .Text(text) => .Str { value: text.clone() }
+            .Number(n) => .Number { value: n.clone() }
+            .Flag(b) => .Bool { value: b }
+            .Null => .Null
+        }
+        out.push(m.keys[i], value)
+    }
+    out.finish()
+}
+
+/// Checks the metadata of a create request. The API needs a real value for each key there.
+priv fn check_new_metadata(metadata: Option<std.json.Value>) fails { ValidationError } {
+    if metadata is .Some(value) { check_metadata(value, false)? }
+}
+
+/// Checks the metadata of one batch item. The API accepts only text values there.
+priv fn check_item_metadata(metadata: Option<std.json.Value>) fails { ValidationError } {
+    let .Some(value) = metadata else { return }
+    check_metadata(value, false)?
+    let .Object { values, .. } = value else { return }
+    for i in 0..values.len() {
+        if values.get(i).as_str() is .None { fail invalid_metadata("must have only text values on a batch item") }
+    }
+}
+
+/// Whether the encoder writes `value` as the number that it holds. A number whose text is not
+/// exact JSON, such as `" 1"`, still reads as a number, but the encoder writes it as `null`.
+priv fn is_sendable_number(value: std.json.Value) -> bool {
+    value.as_f64() is .Some(_) && value.encode() != ENCODED_NULL
+}
+
+/// Checks a metadata object. `allow_null` lets a key hold `null`, which updates use to remove it.
+priv fn check_metadata(metadata: std.json.Value, allow_null: bool) fails { ValidationError } {
+    let .Object { keys, values } = metadata else { fail invalid_metadata("must be a JSON object") }
+    if keys.len() > MAX_METADATA_KEYS { fail invalid_metadata("must have at most $MAX_METADATA_KEYS keys") }
+    for i in 0..keys.len() {
+        check_metadata_key(keys.get(i))?
+        check_metadata_value(values.get(i), allow_null)?
+    }
+}
+
+priv fn check_metadata_key(key: str) fails { ValidationError } {
+    if std.text.char_count(key) > MAX_METADATA_KEY_CHARS {
+        fail invalid_metadata("must have keys of at most $MAX_METADATA_KEY_CHARS characters")
+    }
+    if key.contains("[") || key.contains("]") { fail invalid_metadata("must not have a bracket in a key") }
+}
+
+priv fn check_metadata_value(value: std.json.Value, allow_null: bool) fails { ValidationError } {
+    match value {
+        .Str { value: text } => if std.text.char_count(text) > MAX_METADATA_TEXT_CHARS {
+            fail invalid_metadata("must have text values of at most $MAX_METADATA_TEXT_CHARS characters")
+        }
+        // The encoder writes a malformed number as `null`, and `null` removes a key.
+        .Number { .. } => if !is_sendable_number(value) { fail invalid_metadata("must not have a malformed number") }
+        .Bool { .. } => ()
+        .Null => if !allow_null { fail invalid_metadata("must not have a null value on create") }
+        .List { .. } | .Object { .. } => fail invalid_metadata("must not have a nested value")
+    }
+}
+
+priv fn invalid_metadata(detail: str) -> ValidationError {
+    ValidationError { field: FIELD_METADATA, detail: detail.clone() }
+}
+
+/// Sends the metadata update that all six resources share: `POST {collection}/{id}`.
+priv fn update_metadata(c: Client, collection: str, id: str, patch: MetadataPatch, options: CallOptions) -> Reply
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    let target: str = resource_path(collection, id)?
+    let value: std.json.Value = match patch {
+        .Merge(metadata) => metadata.to_json()
+        .Clear => .Null
+    }
+    if patch is .Merge(_) { check_metadata(value, true)? }
+    let body: std.json.ObjectBuilder = std.json.object()
+    body.push(FIELD_METADATA, value)
+    post_reply(c, target, body.finish().encode(), options)?
+}

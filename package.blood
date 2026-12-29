@@ -1,0 +1,13 @@
+/// `olostep`: experimental client for the Olostep API over `needs { http.Client }`.
+///
+/// The SDK opens no socket, reads no file and starts no process itself. The `caps` ceiling repeats
+/// what `http` declares, because a package cannot grant a dependency more than it holds.
+/// `workspace.blood` pins the compiler and holds the grants for the packages below `http`.
+Package {
+    name: "olostep"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

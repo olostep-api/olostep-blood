@@ -1,0 +1,42 @@
+namespace olostep
+
+priv fn refused_client(api_key: str, base_url: str) -> str {
+    try {
+        let client: Client = Client.with_base_url(api_key, base_url)?
+        client.close()
+        "accepted"
+    } catch {
+        ValidationError { field, .. } => field
+    }
+}
+
+test "Client.new refuses an empty key and a key that no header can hold" {
+    for key in ["", " ", "a b", "a\n", "a\u{7f}", "ключ"] {
+        assert refused_client(key, DEFAULT_BASE_URL) == "api_key"
+    }
+    assert refused_client("!~", DEFAULT_BASE_URL) == "accepted"
+}
+
+test "Client.with_base_url accepts http and https origins only" {
+    for url in ["", "/", "api.olostep.com", "ftp://host", "https://", "https://user@host", "https://h?x=1", "https://h#f", "https://h h"] {
+        assert refused_client(TEST_KEY, url) == "base_url"
+    }
+    for url in ["https://h", "http://localhost:8080", "https://h/prefix//"] {
+        assert refused_client(TEST_KEY, url) == "accepted"
+    }
+}
+
+test "Client.with_base_url trims slashes and keeps a path prefix" {
+    provide { http.Client.Stub(stub_any(200, scrape_json())) } {
+        let client: Client = Client.with_base_url(TEST_KEY, "http://localhost:8080/proxy//")?
+        defer client.close()
+        let _ = client.get_scrape("s1")?
+        assert http.ClientStubCtrl.requests()[0].url == "http://localhost:8080/proxy/v1/scrapes/s1"
+    }
+}
+
+test "a client shows its key as redacted" {
+    let client: Client = Client.new(TEST_KEY)?
+    defer client.close()
+    assert std.text.show(client.key) == "<REDACTED>"
+}

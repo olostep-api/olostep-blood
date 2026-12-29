@@ -1,0 +1,903 @@
+{
+  "fixture_version": 1,
+  "synthetic": true,
+  "notes": [
+    "No captured customer data or live API responses.",
+    "Query ordering is not significant; repeated query keys and values are significant.",
+    "Fixtures exercise behavior; they do not establish undocumented service guarantees.",
+    "Every resource response carries metadata. The cancel summary has none, and its schema allows no other field, so that case carries no future_field.",
+    "updateBatchMetadata uses POST /v1/batches/{batchId}.",
+    "A caller-supplied Idempotency-Key goes to every POST except cancelBatch, which does not accept one."
+  ],
+  "cases": [
+    {
+      "id": "createScrape",
+      "operation_id": "createScrape",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scrapes",
+        "query": [],
+        "json": {
+          "url_to_scrape": "https://example.com",
+          "formats": [
+            "markdown"
+          ],
+          "wait_before_scraping": 0,
+          "remove_css_selectors": [
+            "nav",
+            ".ads"
+          ],
+          "metadata": {
+            "team": "sdk"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic",
+          "Idempotent-Replayed": "true"
+        },
+        "json": {
+          "id": "scrape_fixture",
+          "object": "scrape",
+          "created": 1764547200,
+          "url": "https://example.com",
+          "retrieve_id": "retrieve_fixture",
+          "result": {
+            "markdown_content": "# Example Domain",
+            "json_content": "{\"name\":\"Example\"}"
+          },
+          "metadata": {
+            "team": "sdk"
+          },
+          "credits_consumed": null,
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    },
+    {
+      "id": "getScrape",
+      "operation_id": "getScrape",
+      "request": {
+        "method": "GET",
+        "path": "/v1/scrapes/scrape_fixture",
+        "query": []
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "id": "scrape_fixture",
+          "object": "scrape",
+          "created": 1764547200,
+          "url": "https://example.com",
+          "retrieve_id": "retrieve_fixture",
+          "result": {
+            "markdown_content": "# Example Domain",
+            "json_content": "{\"name\":\"Example\"}"
+          },
+          "metadata": {
+            "team": "sdk"
+          },
+          "credits_consumed": null,
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    },
+    {
+      "id": "updateScrapeMetadata",
+      "operation_id": "updateScrapeMetadata",
+      "request": {
+        "method": "POST",
+        "path": "/v1/scrapes/scrape_fixture",
+        "query": [],
+        "json": {
+          "metadata": {
+            "source": "",
+            "owner": null,
+            "attempt": 3,
+            "team": "sdk"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "id": "scrape_fixture",
+          "object": "scrape",
+          "created": 1764547200,
+          "url": "https://example.com",
+          "retrieve_id": "retrieve_fixture",
+          "result": {
+            "markdown_content": "# Example Domain",
+            "json_content": "{\"name\":\"Example\"}"
+          },
+          "metadata": {
+            "attempt": "3",
+            "team": "sdk"
+          },
+          "credits_consumed": null,
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    },
+    {
+      "id": "createBatch",
+      "operation_id": "createBatch",
+      "request": {
+        "method": "POST",
+        "path": "/v1/batches",
+        "query": [],
+        "json": {
+          "items": [
+            {
+              "custom_id": "item-1",
+              "url": "https://example.com"
+            },
+            {
+              "custom_id": 2,
+              "url": "https://example.org"
+            }
+          ],
+          "metadata": {
+            "source": "sdk-fixture"
+          },
+          "webhook": {
+            "url": "https://hooks.example.com/olostep",
+            "events": [
+              "batch.completed"
+            ]
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "id": "batch_fixture",
+          "object": "batch",
+          "status": "in_progress",
+          "created": 1764547200.5,
+          "total_urls": 2,
+          "completed_urls": 0.0,
+          "metadata": {
+            "source": "sdk-fixture"
+          },
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    },
+    {
+      "id": "getBatch",
+      "operation_id": "getBatch",
+      "request": {
+        "method": "GET",
+        "path": "/v1/batches/batch_fixture",
+        "query": []
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "id": "batch_fixture",
+          "object": "batch",
+          "status": "in_progress",
+          "created": 1764547200.5,
+          "total_urls": 2,
+          "completed_urls": 0.0,
+          "metadata": {
+            "source": "sdk-fixture"
+          },
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    },
+    {
+      "id": "updateBatchMetadata",
+      "operation_id": "updateBatchMetadata",
+      "request": {
+        "method": "POST",
+        "path": "/v1/batches/batch_fixture",
+        "query": [],
+        "json": {
+          "metadata": {
+            "source": "",
+            "owner": null,
+            "attempt": 3,
+            "team": "sdk"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "id": "batch_fixture",
+          "object": "batch",
+          "status": "in_progress",
+          "created": 1764547200.5,
+          "total_urls": 2,
+          "completed_urls": 0.0,
+          "metadata": {
+            "attempt": "3",
+            "team": "sdk"
+          },
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    },
+    {
+      "id": "listBatchItems",
+      "operation_id": "listBatchItems",
+      "request": {
+        "method": "GET",
+        "path": "/v1/batches/batch_fixture/items",
+        "query": [
+          [
+            "status",
+            "completed"
+          ],
+          [
+            "cursor",
+            "0"
+          ],
+          [
+            "limit",
+            "2"
+          ]
+        ]
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "id": "batch_fixture",
+          "object": "batch",
+          "status": "completed",
+          "items": [
+            {
+              "custom_id": "item-1",
+              "retrieve_id": "retrieve_fixture",
+              "url": "https://example.com"
+            },
+            {
+              "custom_id": "2",
+              "retrieve_id": "retrieve_fixture_2",
+              "url": "https://example.org"
+            }
+          ],
+          "items_count": 2.0,
+          "metadata": {},
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    },
+    {
+      "id": "cancelBatch",
+      "operation_id": "cancelBatch",
+      "request": {
+        "method": "POST",
+        "path": "/v1/batches/batch_fixture/cancel",
+        "query": []
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "total_count": 6,
+          "done_count": 3,
+          "in_flight_count": 1,
+          "canceled_count": 2.0
+        }
+      }
+    },
+    {
+      "id": "createCrawl",
+      "operation_id": "createCrawl",
+      "request": {
+        "method": "POST",
+        "path": "/v1/crawls",
+        "query": [],
+        "json": {
+          "start_url": "https://example.com",
+          "max_pages": 2,
+          "follow_robots_txt": false,
+          "metadata": {
+            "source": "sdk-fixture"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "id": "crawl_fixture",
+          "object": "crawl",
+          "status": "in_progress",
+          "created": 1764547200.0,
+          "start_url": "https://example.com",
+          "max_pages": 2,
+          "metadata": {
+            "source": "sdk-fixture"
+          },
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    },
+    {
+      "id": "getCrawl",
+      "operation_id": "getCrawl",
+      "request": {
+        "method": "GET",
+        "path": "/v1/crawls/crawl_fixture",
+        "query": []
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "id": "crawl_fixture",
+          "object": "crawl",
+          "status": "in_progress",
+          "created": 1764547200.0,
+          "start_url": "https://example.com",
+          "max_pages": 2,
+          "metadata": {
+            "source": "sdk-fixture"
+          },
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    },
+    {
+      "id": "updateCrawlMetadata",
+      "operation_id": "updateCrawlMetadata",
+      "request": {
+        "method": "POST",
+        "path": "/v1/crawls/crawl_fixture",
+        "query": [],
+        "json": {
+          "metadata": {
+            "source": "",
+            "owner": null,
+            "attempt": 3,
+            "team": "sdk"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "id": "crawl_fixture",
+          "object": "crawl",
+          "status": "in_progress",
+          "created": 1764547200.0,
+          "start_url": "https://example.com",
+          "max_pages": 2,
+          "metadata": {
+            "attempt": "3",
+            "team": "sdk"
+          },
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    },
+    {
+      "id": "listCrawlPages",
+      "operation_id": "listCrawlPages",
+      "request": {
+        "method": "GET",
+        "path": "/v1/crawls/crawl_fixture/pages",
+        "query": [
+          [
+            "cursor",
+            "0"
+          ],
+          [
+            "limit",
+            "2"
+          ],
+          [
+            "search_query",
+            "a & b"
+          ],
+          [
+            "formats",
+            "html"
+          ],
+          [
+            "formats",
+            "markdown"
+          ]
+        ]
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "crawl_id": "crawl_fixture",
+          "object": "crawl",
+          "status": "completed",
+          "pages_count": 1,
+          "pages": [
+            {
+              "id": "page_fixture",
+              "retrieve_id": "retrieve_fixture",
+              "url": "https://example.com",
+              "is_external": false
+            }
+          ],
+          "external_urls": [
+            "https://example.org"
+          ],
+          "failed_urls": [],
+          "metadata": {
+            "external_urls": [
+              "https://example.org"
+            ],
+            "failed_urls": []
+          },
+          "cursor": 2.0,
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    },
+    {
+      "id": "createMap",
+      "operation_id": "createMap",
+      "request": {
+        "method": "POST",
+        "path": "/v1/maps",
+        "query": [],
+        "json": {
+          "url": "https://example.com",
+          "include_subdomain": false,
+          "metadata": {
+            "source": "sdk-fixture"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "id": "map_fixture",
+          "urls_count": 1,
+          "urls": [
+            "https://example.com"
+          ],
+          "cursor": "next-map-page",
+          "metadata": {
+            "source": "sdk-fixture"
+          },
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    },
+    {
+      "id": "getMap",
+      "operation_id": "getMap",
+      "request": {
+        "method": "GET",
+        "path": "/v1/maps/map_fixture",
+        "query": []
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "id": "map_fixture",
+          "urls_count": 1,
+          "urls": [
+            "https://example.com"
+          ],
+          "cursor": null,
+          "metadata": {
+            "source": "sdk-fixture"
+          },
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    },
+    {
+      "id": "updateMapMetadata",
+      "operation_id": "updateMapMetadata",
+      "request": {
+        "method": "POST",
+        "path": "/v1/maps/map_fixture",
+        "query": [],
+        "json": {
+          "metadata": {
+            "source": "",
+            "owner": null,
+            "attempt": 3,
+            "team": "sdk"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "id": "map_fixture",
+          "urls_count": 1,
+          "urls": [
+            "https://example.com"
+          ],
+          "cursor": null,
+          "metadata": {
+            "attempt": "3",
+            "team": "sdk"
+          },
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    },
+    {
+      "id": "createAnswer",
+      "operation_id": "createAnswer",
+      "request": {
+        "method": "POST",
+        "path": "/v1/answers",
+        "query": [],
+        "json": {
+          "task": "Describe example.com",
+          "json_format": {
+            "name": "string"
+          },
+          "metadata": {
+            "source": "sdk-fixture"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "id": "answer_fixture",
+          "object": "answer",
+          "created": 1764547200,
+          "task": "Describe example.com",
+          "metadata": {
+            "source": "sdk-fixture"
+          },
+          "result": {
+            "json_content": "{\"name\":\"Example\"}",
+            "sources": [
+              "https://example.com"
+            ]
+          },
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    },
+    {
+      "id": "getAnswer",
+      "operation_id": "getAnswer",
+      "request": {
+        "method": "GET",
+        "path": "/v1/answers/answer_fixture",
+        "query": []
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "id": "answer_fixture",
+          "object": "answer",
+          "created": 1764547200,
+          "task": "Describe example.com",
+          "metadata": {
+            "source": "sdk-fixture"
+          },
+          "result": {
+            "json_content": "{\"name\":\"Example\"}",
+            "sources": [
+              "https://example.com"
+            ]
+          },
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    },
+    {
+      "id": "updateAnswerMetadata",
+      "operation_id": "updateAnswerMetadata",
+      "request": {
+        "method": "POST",
+        "path": "/v1/answers/answer_fixture",
+        "query": [],
+        "json": {
+          "metadata": {
+            "source": "",
+            "owner": null,
+            "attempt": 3,
+            "team": "sdk"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "id": "answer_fixture",
+          "object": "answer",
+          "created": 1764547200,
+          "task": "Describe example.com",
+          "metadata": {
+            "attempt": "3",
+            "team": "sdk"
+          },
+          "result": {
+            "json_content": "{\"name\":\"Example\"}",
+            "sources": [
+              "https://example.com"
+            ]
+          },
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    },
+    {
+      "id": "createSearch",
+      "operation_id": "createSearch",
+      "request": {
+        "method": "POST",
+        "path": "/v1/searches",
+        "query": [],
+        "json": {
+          "query": "example domain",
+          "category": {
+            "type": "people",
+            "parameters": {
+              "job_title": "Engineer",
+              "years_of_experience": 0
+            }
+          },
+          "limit": 2,
+          "metadata": {
+            "source": "sdk-fixture"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "id": "search_fixture",
+          "object": "search",
+          "created": 1764547200,
+          "query": "example domain",
+          "metadata": {
+            "source": "sdk-fixture"
+          },
+          "result": {
+            "links": [
+              {
+                "url": "https://example.com",
+                "title": "Example Domain"
+              }
+            ]
+          },
+          "credits_consumed": 1.0,
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    },
+    {
+      "id": "getSearch",
+      "operation_id": "getSearch",
+      "request": {
+        "method": "GET",
+        "path": "/v1/searches/search_fixture",
+        "query": []
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "id": "search_fixture",
+          "object": "search",
+          "created": 1764547200,
+          "query": "example domain",
+          "metadata": {
+            "source": "sdk-fixture"
+          },
+          "result": {
+            "links": [
+              {
+                "url": "https://example.com",
+                "title": "Example Domain"
+              }
+            ]
+          },
+          "credits_consumed": 1.0,
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    },
+    {
+      "id": "updateSearchMetadata",
+      "operation_id": "updateSearchMetadata",
+      "request": {
+        "method": "POST",
+        "path": "/v1/searches/search_fixture",
+        "query": [],
+        "json": {
+          "metadata": {
+            "source": "",
+            "owner": null,
+            "attempt": 3,
+            "team": "sdk"
+          }
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "id": "search_fixture",
+          "object": "search",
+          "created": 1764547200,
+          "query": "example domain",
+          "metadata": {
+            "attempt": "3",
+            "team": "sdk"
+          },
+          "result": {
+            "links": [
+              {
+                "url": "https://example.com",
+                "title": "Example Domain"
+              }
+            ]
+          },
+          "credits_consumed": 1.0,
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    },
+    {
+      "id": "retrieve",
+      "operation_id": "retrieve",
+      "request": {
+        "method": "GET",
+        "path": "/v1/retrieve",
+        "query": [
+          [
+            "retrieve_id",
+            "retrieve_fixture"
+          ],
+          [
+            "formats",
+            "html"
+          ],
+          [
+            "formats",
+            "markdown"
+          ]
+        ]
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "x-fixture": "synthetic"
+        },
+        "json": {
+          "html_content": "<h1>Example</h1>",
+          "markdown_content": "# Example",
+          "json_content": null,
+          "metadata": {},
+          "future_field": {
+            "preserved": true
+          }
+        }
+      }
+    }
+  ]
+}

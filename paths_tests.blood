@@ -1,0 +1,41 @@
+namespace olostep
+
+test "an ID that could change the path is refused before sending" {
+    for id in ["", ".", "..", "a/b", "a\\b", "a?b", "a#b", "a%2Fb", "a;b", "a\nb", "a\u{0}", "a\u{7f}"] {
+        assert_refused(.GetScrape(id.clone()), "id")
+        assert_refused(.UpdateScrape { id: id.clone(), patch: .Clear }, "id")
+        assert_refused(.CancelBatch(id.clone()), "id")
+        assert_refused(.ListBatchItems { id: id.clone(), params: BatchItemsParams {} }, "id")
+    }
+}
+
+test "a safe ID is percent-encoded into one segment" {
+    assert resource_path(PATH_SCRAPES, "scrape_1-a.b~c")? == "/v1/scrapes/scrape_1-a.b~c"
+    assert resource_path(PATH_MAPS, "a b:ü&=+")? == "/v1/maps/a%20b%3A%C3%BC%26%3D%2B"
+}
+
+test "a query keeps repeated names and escapes values" {
+    assert with_query("/p", []) == "/p"
+    assert with_query("/p", [("formats", "a"), ("formats", "b c&d"), ("x[]", "")]) == "/p?formats=a&formats=b%20c%26d&x%5B%5D="
+}
+
+test "cursors and limits must stay in the safe range" {
+    for cursor in [9_007_199_254_740_992i64, -9_007_199_254_740_992] {
+        assert_refused(.ListBatchItems { id: "b1", params: BatchItemsParams { cursor: .Some(cursor) } }, "cursor")
+    }
+    assert_refused(.ListBatchItems { id: "b1", params: BatchItemsParams { limit: .Some(9_007_199_254_740_992) } }, "limit")
+}
+
+test "raw_request refuses a path that leaves the origin or climbs" {
+    for path in [
+        "", "v1/scrapes", "https://evil.example", "//evil.example", "/a?b", "/a#b", "/a\\b", "/a\nb"
+        "/..", "/a/../b", "/a/./b", "/a/.", "/%2e%2e/b", "/%2E./b", "/a%5cb", "/a%0ab", "/%2f/evil"
+        "/%252e%252e/b", "/%25252e", "/a%", "/a%zz", "/a%ff"
+        "/v1/scrapes%3Fadmin=1", "/v1/scrapes%23frag", "/v1/a%253Fb", "/v1/a%2523b"
+    ] {
+        assert_refused(.Raw(RawRequest { method: .Get, path: path.clone() }), "path")
+    }
+    for path in ["/", "/v1/scrapes", "/v1/scrapes/", "/v1/a%20b", "/v1/a%2520b", "/v1/..a/b.."] {
+        check_raw_path(path)?
+    }
+}

@@ -1,0 +1,225 @@
+/// Batches: scrape many URLs in one job.
+namespace olostep
+
+/// A job that the API still works on.
+pub const STATUS_IN_PROGRESS: str = "in_progress"
+
+/// A job that the API finished.
+pub const STATUS_COMPLETED: str = "completed"
+
+/// A batch item that failed, for [[BatchItemsParams]]`.status`.
+pub const STATUS_FAILED: str = "failed"
+
+priv const FIELD_TOTAL_URLS: str = "total_urls"
+priv const FIELD_COMPLETED_URLS: str = "completed_urls"
+priv const FIELD_ITEMS: str = "items"
+priv const FIELD_ITEMS_COUNT: str = "items_count"
+priv const FIELD_TOTAL_COUNT: str = "total_count"
+priv const FIELD_DONE_COUNT: str = "done_count"
+priv const FIELD_IN_FLIGHT_COUNT: str = "in_flight_count"
+priv const FIELD_CANCELED_COUNT: str = "canceled_count"
+
+priv const INPUT_ITEMS: str = "items"
+priv const INPUT_ITEM_URL: str = "items.url"
+priv const INPUT_ITEM_CUSTOM_ID: str = "items.custom_id"
+
+priv const QUERY_STATUS: str = "status"
+
+/// One URL of a [[BatchRequest]].
+@derive(std.Json)
+pub struct BatchItem {
+    pub url: str
+    /// Your own identifier: a text that is not empty, or a number.
+    @std.Json(omit_empty: true)
+    pub custom_id: Option<std.json.Value> = .None
+    /// Build it with [[Metadata]]. An item accepts text values only.
+    @std.Json(omit_empty: true)
+    pub metadata: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true)
+    pub screen_size: Option<std.json.Value> = .None
+    /// The two-letter code of the country to scrape from.
+    @std.Json(omit_empty: true)
+    pub country: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub state: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub city: Option<str> = .None
+}
+
+/// The body of `POST /v1/batches`. The SDK leaves out every field that you do not set.
+@derive(std.Json)
+pub struct BatchRequest {
+    /// The URLs to scrape. At least one.
+    pub items: Vec<BatchItem>
+    @std.Json(omit_empty: true)
+    pub country: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub parser: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true)
+    pub screen_size: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true)
+    pub links_on_page: Option<std.json.Value> = .None
+    /// Build it with [[Metadata]]: `metadata: .Some(m.to_json())`.
+    @std.Json(omit_empty: true)
+    pub metadata: Option<std.json.Value> = .None
+    /// How long the API keeps the results, for example `{"expires_in":"30d"}`.
+    @std.Json(omit_empty: true)
+    pub storage: Option<std.json.Value> = .None
+    /// A URL, an object with `url` and `events`, an object with a webhook `id`, or `false`.
+    @std.Json(omit_empty: true)
+    pub webhook: Option<std.json.Value> = .None
+    /// The time window for the whole batch, such as `10m` or `1h`.
+    @std.Json(omit_empty: true)
+    pub completion_window: Option<str> = .None
+}
+
+/// A batch. `raw` keeps every field that the API sent.
+pub struct Batch {
+    pub id: str
+    pub object: str
+    /// Stays text, so a new server status never breaks decoding.
+    pub status: str
+    /// Unix time in seconds.
+    pub created: f64
+    pub total_urls: u64
+    pub completed_urls: u64
+    pub metadata: std.json.Value
+    pub raw: std.json.Value
+    pub idempotent_replayed: bool
+}
+
+/// The item counts of a cancelled batch.
+pub struct BatchCancellation {
+    pub total_count: u64
+    pub done_count: u64
+    /// Items that were running. They can still finish.
+    pub in_flight_count: u64
+    pub canceled_count: u64
+    pub raw: std.json.Value
+    pub idempotent_replayed: bool
+}
+
+/// Query parameters of [[Client.list_batch_items]].
+pub struct BatchItemsParams {
+    /// Selects `completed` or `failed` items.
+    pub status: Option<str> = .None
+    /// The cursor of the previous page.
+    pub cursor: Option<i64> = .None
+    pub limit: Option<u64> = .None
+}
+
+/// One page of batch items.
+pub struct BatchItemsPage {
+    pub id: str
+    pub object: str
+    pub status: str
+    /// The items, each an object with `custom_id`, `retrieve_id` and `url`.
+    pub items: Vec<std.json.Value>
+    pub items_count: u64
+    /// Reads the next page. `.None` on the last page, and also when the API sends a number that it
+    /// cannot accept back; [[Client.next_batch_items_page]] reports that case.
+    pub cursor: Option<i64>
+    pub raw: std.json.Value
+    pub idempotent_replayed: bool
+}
+
+/// Starts a batch: `POST /v1/batches`.
+pub fn Client.create_batch(c: Client, body: BatchRequest, options: CallOptions = CallOptions {}) -> Batch
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    if body.items.is_empty() { fail ValidationError { field: INPUT_ITEMS, detail: "must not be empty" } }
+    for item in body.items { check_batch_item(item)? }
+    check_new_metadata(body.metadata)?
+    batch_of(post_reply(c, PATH_BATCHES, std.json.encode(body), options)?)?
+}
+
+/// Reads a batch: `GET /v1/batches/{batchId}`.
+pub fn Client.get_batch(c: Client, id: str, options: CallOptions = CallOptions {}) -> Batch
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    batch_of(get_reply(c, resource_path(PATH_BATCHES, id)?, options)?)?
+}
+
+/// Cancels the queued items of a batch: `POST /v1/batches/{batchId}/cancel`. The API takes no
+/// idempotency key here, so the SDK refuses one.
+pub fn Client.cancel_batch(c: Client, id: str, options: CallOptions = CallOptions {}) -> BatchCancellation
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    let target: str = "${resource_path(PATH_BATCHES, id)?}$SUBPATH_CANCEL"
+    let Reply { status, raw, idempotent_replayed } = send_typed(c, Call { method: .Post, target }, options)?
+    BatchCancellation {
+        total_count: require_u64(raw, FIELD_TOTAL_COUNT, status)?
+        done_count: require_u64(raw, FIELD_DONE_COUNT, status)?
+        in_flight_count: require_u64(raw, FIELD_IN_FLIGHT_COUNT, status)?
+        canceled_count: require_u64(raw, FIELD_CANCELED_COUNT, status)?
+        raw
+        idempotent_replayed
+    }
+}
+
+/// Reads one page of finished items: `GET /v1/batches/{batchId}/items`. Use
+/// [[Client.next_batch_items_page]] to walk all pages.
+pub fn Client.list_batch_items(
+    c: Client
+    id: str
+    params: BatchItemsParams = BatchItemsParams {}
+    options: CallOptions = CallOptions {}
+) -> BatchItemsPage
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    let path: str = "${resource_path(PATH_BATCHES, id)?}$SUBPATH_ITEMS"
+    let query: Vec<(str, str)> = []
+    if params.status is .Some(status) { query.push((QUERY_STATUS, status.clone())) }
+    push_page_query(mut query, params.cursor, params.limit)?
+    let Reply { status, raw, idempotent_replayed } = get_reply(c, with_query(path, query), options)?
+    BatchItemsPage {
+        id: require_str(raw, FIELD_ID, status)?
+        object: require_str(raw, FIELD_OBJECT, status)?
+        status: require_str(raw, FIELD_STATUS, status)?
+        items: require_list(raw, FIELD_ITEMS, status)?
+        items_count: require_u64(raw, FIELD_ITEMS_COUNT, status)?
+        cursor: page_cursor(raw, status)?
+        raw
+        idempotent_replayed
+    }
+}
+
+/// Merges or clears the metadata of a batch: `POST /v1/batches/{batchId}`.
+pub fn Client.update_batch_metadata(c: Client, id: str, patch: MetadataPatch, options: CallOptions = CallOptions {}) -> Batch
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError }
+{
+    batch_of(update_metadata(c, PATH_BATCHES, id, patch, options)?)?
+}
+
+priv fn check_batch_item(item: BatchItem) fails { ValidationError } {
+    check_not_empty(INPUT_ITEM_URL, item.url)?
+    if item.custom_id is .Some(custom_id) {
+        let usable: bool = match custom_id {
+            .Str { value } => !value.is_empty()
+            .Number { .. } => is_sendable_number(custom_id)
+            .Null | .Bool { .. } | .List { .. } | .Object { .. } => false
+        }
+        if !usable { fail ValidationError { field: INPUT_ITEM_CUSTOM_ID, detail: "must be a non-empty text or a number" } }
+    }
+    check_item_metadata(item.metadata)?
+}
+
+priv fn batch_of(move reply: Reply) -> Batch fails { DecodeError } {
+    let Reply { status, raw, idempotent_replayed } = move reply
+    Batch {
+        id: require_str(raw, FIELD_ID, status)?
+        object: require_str(raw, FIELD_OBJECT, status)?
+        status: require_str(raw, FIELD_STATUS, status)?
+        created: require_f64(raw, FIELD_CREATED, status)?
+        total_urls: require_u64(raw, FIELD_TOTAL_URLS, status)?
+        completed_urls: require_u64(raw, FIELD_COMPLETED_URLS, status)?
+        metadata: response_metadata(raw, status)?
+        raw
+        idempotent_replayed
+    }
+}

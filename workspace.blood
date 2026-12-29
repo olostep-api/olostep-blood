@@ -1,0 +1,11 @@
+/// The SDK and its example. The compiler pin and the grants live here, because a workspace member
+/// cannot declare `toolchain`, and one set of grants then serves both members.
+Workspace {
+    members: [".", "examples/quickstart"]
+    toolchain: "0.0.26"
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

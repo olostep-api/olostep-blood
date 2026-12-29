@@ -1,0 +1,363 @@
+/// Compares every typed operation with its case in `testdata/wire-cases.json`.
+namespace olostep
+
+priv const FIXTURE_FILE: str = "testdata/wire-cases.json"
+priv const CASE_COUNT: u64 = 22
+priv const CANCEL_CASE: str = "cancelBatch"
+priv const JSON_MEDIA: str = "application/json"
+
+/// The typed fields of one response as JSON, next to what every response carries.
+priv struct Seen {
+    priv typed: std.json.Value
+    priv raw: std.json.Value
+    priv replayed: bool
+}
+
+priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+priv fn json_of<T: std.Json>(value: T) -> std.json.Value fails { std.json.Bad } { json(std.json.encode<T>(value))? }
+
+priv fn field_text(value: std.json.Value, name: str) -> str fails { std.NotFound } {
+    value.get(name)?.as_str() ?? ""
+}
+
+priv fn seen_scrape(s: Scrape) -> Seen fails { std.json.Bad } {
+    let typed: std.json.ObjectBuilder = std.json.object()
+    typed.push("id", json_of(s.id)?)
+    typed.push("object", json_of(s.object)?)
+    typed.push("created", json_of(s.created)?)
+    typed.push("url", json_of(s.url)?)
+    typed.push("retrieve_id", json_of(s.retrieve_id)?)
+    typed.push("result", s.result)
+    typed.push("metadata", s.metadata)
+    Seen { typed: typed.finish(), raw: s.raw.clone(), replayed: s.idempotent_replayed }
+}
+
+priv fn seen_batch(b: Batch) -> Seen fails { std.json.Bad } {
+    let typed: std.json.ObjectBuilder = std.json.object()
+    typed.push("id", json_of(b.id)?)
+    typed.push("object", json_of(b.object)?)
+    typed.push("status", json_of(b.status)?)
+    typed.push("created", json_of(b.created)?)
+    typed.push("total_urls", json_of(b.total_urls)?)
+    typed.push("completed_urls", json_of(b.completed_urls)?)
+    typed.push("metadata", b.metadata)
+    Seen { typed: typed.finish(), raw: b.raw.clone(), replayed: b.idempotent_replayed }
+}
+
+priv fn seen_cancellation(b: BatchCancellation) -> Seen fails { std.json.Bad } {
+    let typed: std.json.ObjectBuilder = std.json.object()
+    typed.push("total_count", json_of(b.total_count)?)
+    typed.push("done_count", json_of(b.done_count)?)
+    typed.push("in_flight_count", json_of(b.in_flight_count)?)
+    typed.push("canceled_count", json_of(b.canceled_count)?)
+    Seen { typed: typed.finish(), raw: b.raw.clone(), replayed: b.idempotent_replayed }
+}
+
+priv fn seen_items(p: BatchItemsPage) -> Seen fails { std.json.Bad } {
+    let typed: std.json.ObjectBuilder = std.json.object()
+    typed.push("id", json_of(p.id)?)
+    typed.push("object", json_of(p.object)?)
+    typed.push("status", json_of(p.status)?)
+    typed.push("items", json_of(p.items)?)
+    typed.push("items_count", json_of(p.items_count)?)
+    if p.cursor is .Some(cursor) { typed.push("cursor", json_of(cursor)?) }
+    Seen { typed: typed.finish(), raw: p.raw.clone(), replayed: p.idempotent_replayed }
+}
+
+priv fn seen_crawl(c: Crawl) -> Seen fails { std.json.Bad } {
+    let typed: std.json.ObjectBuilder = std.json.object()
+    typed.push("id", json_of(c.id)?)
+    typed.push("object", json_of(c.object)?)
+    typed.push("status", json_of(c.status)?)
+    typed.push("created", json_of(c.created)?)
+    typed.push("start_url", json_of(c.start_url)?)
+    typed.push("metadata", c.metadata)
+    Seen { typed: typed.finish(), raw: c.raw.clone(), replayed: c.idempotent_replayed }
+}
+
+priv fn seen_pages(p: CrawlPagesPage) -> Seen fails { std.json.Bad } {
+    let typed: std.json.ObjectBuilder = std.json.object()
+    typed.push("object", json_of(p.object)?)
+    typed.push("status", json_of(p.status)?)
+    typed.push("pages_count", json_of(p.pages_count)?)
+    typed.push("pages", json_of(p.pages)?)
+    typed.push("external_urls", json_of(p.external_urls)?)
+    typed.push("failed_urls", json_of(p.failed_urls)?)
+    typed.push("metadata", p.metadata)
+    if p.cursor is .Some(cursor) { typed.push("cursor", json_of(cursor)?) }
+    Seen { typed: typed.finish(), raw: p.raw.clone(), replayed: p.idempotent_replayed }
+}
+
+priv fn seen_map(m: SiteMap) -> Seen fails { std.json.Bad } {
+    let typed: std.json.ObjectBuilder = std.json.object()
+    typed.push("id", json_of(m.id)?)
+    typed.push("urls_count", json_of(m.urls_count)?)
+    typed.push("urls", json_of(m.urls)?)
+    typed.push("cursor", json_of(m.cursor)?)
+    typed.push("metadata", m.metadata)
+    Seen { typed: typed.finish(), raw: m.raw.clone(), replayed: m.idempotent_replayed }
+}
+
+priv fn seen_answer(a: Answer) -> Seen fails { std.json.Bad } {
+    let typed: std.json.ObjectBuilder = std.json.object()
+    typed.push("id", json_of(a.id)?)
+    typed.push("object", json_of(a.object)?)
+    typed.push("created", json_of(a.created)?)
+    typed.push("task", json_of(a.task)?)
+    typed.push("metadata", a.metadata)
+    typed.push("result", a.result)
+    Seen { typed: typed.finish(), raw: a.raw.clone(), replayed: a.idempotent_replayed }
+}
+
+priv fn seen_search(s: Search) -> Seen fails { std.json.Bad } {
+    let typed: std.json.ObjectBuilder = std.json.object()
+    typed.push("id", json_of(s.id)?)
+    typed.push("created", json_of(s.created)?)
+    typed.push("query", json_of(s.query)?)
+    typed.push("metadata", s.metadata)
+    typed.push("result", s.result)
+    Seen { typed: typed.finish(), raw: s.raw.clone(), replayed: s.idempotent_replayed }
+}
+
+priv fn seen_content(r: RetrievedContent) -> Seen fails { std.json.Bad } {
+    let typed: std.json.ObjectBuilder = std.json.object()
+    typed.push("markdown_content", json_of(r.markdown_content)?)
+    typed.push("html_content", json_of(r.html_content)?)
+    typed.push("json_content", json_of(r.json_content)?)
+    Seen { typed: typed.finish(), raw: r.raw.clone(), replayed: r.idempotent_replayed }
+}
+
+/// The patch that all six update cases send.
+priv fn fixture_patch() -> MetadataPatch {
+    let m: Metadata = Metadata.new()
+    m.clear_key("source")
+    m.set("owner", .Null)
+    m.set("attempt", .Number(std.json.Number { text: "3" }))
+    m.set("team", .Text("sdk"))
+    .Merge(m)
+}
+
+priv fn fixture_metadata(key: str, value: str) -> Option<std.json.Value> {
+    let m: Metadata = Metadata.new()
+    m.set(key, .Text(value.clone()))
+    .Some(m.to_json())
+}
+
+/// Makes the typed call of one case. An unknown case fails as `std.NotFound`.
+priv fn call_case(client: Client, id: str, options: CallOptions) -> Seen
+    needs { http.Client }
+    fails { ApiError, DecodeError, TransportError, ValidationError, TimeoutError, std.json.Bad, std.NotFound }
+{
+    let source: Option<std.json.Value> = fixture_metadata("source", "sdk-fixture")
+    match id {
+        "createScrape" => seen_scrape(client.create_scrape(ScrapeRequest {
+            url_to_scrape: EXAMPLE_URL
+            formats: ["markdown"]
+            wait_before_scraping: .Some(0)
+            remove_css_selectors: .Some(json(r#"["nav",".ads"]"#)?)
+            metadata: fixture_metadata("team", "sdk")
+        }, options)?)?
+        "getScrape" => seen_scrape(client.get_scrape("scrape_fixture")?)?
+        "updateScrapeMetadata" => seen_scrape(client.update_scrape_metadata("scrape_fixture", fixture_patch(), options)?)?
+        "createBatch" => seen_batch(client.create_batch(BatchRequest {
+            items: [
+                BatchItem { url: EXAMPLE_URL, custom_id: .Some(.Str("item-1")) }
+                BatchItem { url: "https://example.org", custom_id: .Some(std.json.Value.from_u64(2)) }
+            ]
+            metadata: source
+            webhook: .Some(json(r#"{"url":"https://hooks.example.com/olostep","events":["batch.completed"]}"#)?)
+        }, options)?)?
+        "getBatch" => seen_batch(client.get_batch("batch_fixture")?)?
+        "updateBatchMetadata" => seen_batch(client.update_batch_metadata("batch_fixture", fixture_patch(), options)?)?
+        "listBatchItems" => seen_items(client.list_batch_items("batch_fixture", BatchItemsParams {
+            status: .Some(STATUS_COMPLETED), cursor: .Some(0), limit: .Some(2)
+        })?)?
+        "cancelBatch" => seen_cancellation(client.cancel_batch("batch_fixture")?)?
+        "createCrawl" => seen_crawl(client.create_crawl(CrawlRequest {
+            start_url: EXAMPLE_URL, max_pages: .Some(2), follow_robots_txt: .Some(false), metadata: source
+        }, options)?)?
+        "getCrawl" => seen_crawl(client.get_crawl("crawl_fixture")?)?
+        "updateCrawlMetadata" => seen_crawl(client.update_crawl_metadata("crawl_fixture", fixture_patch(), options)?)?
+        "listCrawlPages" => seen_pages(client.list_crawl_pages("crawl_fixture", CrawlPagesParams {
+            cursor: .Some(0), limit: .Some(2), search_query: .Some("a & b"), formats: ["html", "markdown"]
+        })?)?
+        "createMap" => seen_map(client.create_map(MapRequest {
+            url: EXAMPLE_URL, include_subdomain: .Some(false), metadata: source
+        }, options)?)?
+        "getMap" => seen_map(client.get_map("map_fixture")?)?
+        "updateMapMetadata" => seen_map(client.update_map_metadata("map_fixture", fixture_patch(), options)?)?
+        "createAnswer" => seen_answer(client.create_answer(AnswerRequest {
+            task: "Describe example.com", json_format: .Some(json(r#"{"name":"string"}"#)?), metadata: source
+        }, options)?)?
+        "getAnswer" => seen_answer(client.get_answer("answer_fixture")?)?
+        "updateAnswerMetadata" => seen_answer(client.update_answer_metadata("answer_fixture", fixture_patch(), options)?)?
+        "createSearch" => seen_search(client.create_search(SearchRequest {
+            query: .Some("example domain")
+            category: .Some(.People(PeopleParameters { job_title: .Some("Engineer"), years_of_experience: .Some(0) }))
+            limit: .Some(2)
+            metadata: source
+        }, options)?)?
+        "getSearch" => seen_search(client.get_search("search_fixture")?)?
+        "updateSearchMetadata" => seen_search(client.update_search_metadata("search_fixture", fixture_patch(), options)?)?
+        "retrieve" => seen_content(client.retrieve(RetrieveParams { retrieve_id: "retrieve_fixture", formats: ["html", "markdown"] })?)?
+        _ => fail std.NotFound {}
+    }
+}
+
+/// Compares a typed value with the fixture. Numbers compare by value, because `2.0` reads as 2.
+priv fn same_value(typed: std.json.Value, want: std.json.Value) -> bool {
+    if typed.is_number() && want.is_number() { typed.as_f64() == want.as_f64() } else { json_equal(typed, want) }
+}
+
+priv fn case_headers(case: std.json.Value) -> http.ClientHeaders fails { http.InvalidHeader, std.NotFound } {
+    let out: http.ClientHeaders = http.ClientHeaders.new()
+    if case.get("response")?.get("headers")? is .Object { keys, values } {
+        for i in 0..keys.len() { out.set(keys.get(i), values.get(i).as_str() ?? "")? }
+    }
+    out
+}
+
+/// Lists the query of a fixture as sorted `name=value` lines.
+priv fn wanted_query(request: std.json.Value) -> str fails { std.NotFound } {
+    let query: std.json.Value = request.get("query")?
+    let out: Vec<str> = []
+    for i in 0..query.len() {
+        let pair: std.json.Value = query.at(i)?
+        out.push("${pair.at(0)?.as_str() ?? ""}=${pair.at(1)?.as_str() ?? ""}")
+    }
+    out.sort()
+    std.text.join(out, "\n")
+}
+
+/// Lists the decoded query of a sent target as sorted `name=value` lines.
+priv fn sent_query(target: str) -> str fails { std.Malformed } {
+    let start: u64 = target.find("?") ?? return ""
+    let out: Vec<str> = []
+    let query: str = target[start + 1..].clone()
+    for pair in query.split("&") {
+        let text: str = ""
+        std.enc.push_percent_decode(mut text, pair)?
+        out.push(text)
+    }
+    out.sort()
+    std.text.join(out, "\n")
+}
+
+/// Compares the one recorded request with the fixture.
+priv fn assert_request(id: str, case: std.json.Value, sent: http.ClientRequest)
+    needs { std.test.Asserts }
+    fails { std.NotFound, std.Malformed, std.json.Bad }
+{
+    let want: std.json.Value = case.get("request")?
+    std.test.assert_eq_str("$id method", http.method_name(sent.method), field_text(want, "method")?)
+    std.test.assert_msg(sent.url.starts_with(DEFAULT_BASE_URL), "$id origin")
+    let target: str = sent.url[DEFAULT_BASE_URL.len()..].clone()
+    let path_end: u64 = target.find("?") ?? target.len()
+    std.test.assert_eq_str("$id path", target[0..path_end].clone(), field_text(want, "path")?)
+    std.test.assert_eq_str("$id query", sent_query(target)?, wanted_query(want)?)
+    std.test.assert_eq_str("$id key", sent.headers.get("Authorization") ?? "", "Bearer $TEST_KEY")
+    let takes_key: bool = sent.method == .Post && id != CANCEL_CASE
+    std.test.assert_eq_str("$id idempotency", sent.headers.get("Idempotency-Key") ?? "none", if takes_key { "key-$id" } else { "none" })
+    match sent.body {
+        .Json(data) => std.test.assert_msg(json_equal(json(data)?, want.get("json")?), "$id body")
+        .Empty => std.test.assert_msg(want.get_view("json") is .None, "$id empty body")
+        .Bytes(_) | .Text(_) => std.test.fail_msg("$id body kind")
+    }
+}
+
+/// Compares the decoded response with the fixture and with the required fields of the contract.
+priv fn assert_response(id: str, case: std.json.Value, seen: Seen, required: std.json.Value)
+    needs { std.test.Asserts }
+    fails { std.NotFound }
+{
+    let response: std.json.Value = case.get("response")?
+    let want: std.json.Value = response.get("json")?
+    std.test.assert_msg(json_equal(seen.raw, want), "$id raw")
+    // The contract closes the cancel summary, so its fixture holds no unknown field.
+    std.test.assert_msg(id == CANCEL_CASE || seen.raw.get_view("future_field") is .Some(_), "$id unknown field")
+    if seen.typed is .Object { keys, values } {
+        std.test.assert_msg(keys.len() > 0, "$id typed fields")
+        for i in 0..keys.len() {
+            std.test.assert_msg(same_value(values.get(i), want.get(keys.get(i))?), "$id typed ${keys.get(i)}")
+        }
+    }
+    for i in 0..required.len() {
+        let name: str = required.at(i)?.as_str() ?? ""
+        std.test.assert_msg(seen.typed.get_view(name) is .Some(_), "$id models required $name")
+    }
+    let replayed: bool = response.get("headers")?.get_view("Idempotent-Replayed") is .Some(_)
+    std.test.assert_msg(seen.replayed == replayed, "$id replayed")
+}
+
+priv fn assert_case(case: std.json.Value, required: std.json.Value)
+    needs { std.test.Asserts }
+    fails {
+        ApiError, DecodeError, TransportError, ValidationError, TimeoutError
+        http.InvalidHeader, std.NotFound, std.Malformed, std.json.Bad
+    }
+{
+    let id: str = field_text(case, "id")?
+    let body: Vec<u8> = std.bytes.of_str(case.get("response")?.get("json")?.encode())
+    let status: u16 = (whole_u64(case.get("response")?.get("status")?) ?? 0).to_u16()
+    let stub: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_default_reply(.Ok { status, headers: case_headers(case)?, body })
+    provide { http.Client.Stub(move stub) } {
+        let client: Client = Client.new(TEST_KEY)?
+        defer client.close()
+        let seen: Seen = call_case(client, id, with_key("key-$id"))?
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        std.test.assert_eq("$id request count", sent.len(), 1)
+        std.test.assert_eq("$id open bodies", http.ClientStubCtrl.open_body_count(), 0)
+        assert_request(id, case, sent[0])?
+        assert_response(id, case, seen, required)?
+    }
+}
+
+/// Whether the concrete `path` fits the `template` of the contract, such as `/v1/maps/{mapId}`.
+priv fn fits_template(path: str, template: str) -> bool {
+    let a: Vec<str> = path.split("/")
+    let b: Vec<str> = template.split("/")
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] && !b[i].starts_with("{") { return false }
+    }
+    true
+}
+
+/// Finds the operation of the contract that a case belongs to, as `method template`, with the
+/// required fields of its response.
+priv fn operation_of(paths: std.json.Value, request: std.json.Value) -> (str, std.json.Value) fails { std.NotFound } {
+    let path: str = field_text(request, "path")?
+    let method: str = std.text.lower(field_text(request, "method")?)
+    let .Object { keys, values } = paths else { fail std.NotFound {} }
+    for i in 0..keys.len() {
+        if !fits_template(path, keys.get(i)) { continue }
+        let operation: std.json.Value = values.get(i).get(method) ?? continue
+        let schema: std.json.Value = operation.get("responses")?.get("200")?.get("content")?.get(JSON_MEDIA)?.get("schema")?
+        return ("$method ${keys.get(i)}", schema.get("required") ?? .Null)
+    }
+    fail std.NotFound {}
+}
+
+test "the wire fixtures match the typed calls and cover the contract" {
+    provide { std.sys.Host } {
+        let fixture: std.json.Value = json(read_repository_file(FIXTURE_FILE)?)?
+        let paths: std.json.Value = json(read_repository_file(SPEC_FILE)?)?.get("paths")?
+        let cases: std.json.Value = fixture.get("cases")?
+        assert cases.len() == CASE_COUNT
+        let covered: Set<str> = Set.new()
+        for i in 0..cases.len() {
+            let case: std.json.Value = cases.at(i)?
+            let (operation, required) = operation_of(paths, case.get("request")?)?
+            assert_case(case, required)?
+            covered.insert(operation)
+        }
+        assert covered.len() == CASE_COUNT
+        let operations: u64 = 0
+        if paths is .Object { values, .. } {
+            for i in 0..values.len() { operations += values.get(i).len() }
+        }
+        assert operations == CASE_COUNT
+    }
+}
